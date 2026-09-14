@@ -674,6 +674,8 @@ void vis_stereo_vins_cpu::trackFeatures()
     // 记录当前帧的追踪特征点数量
     after_tracking = curr_tracked_cam0_points.size();
 
+    std::cout << "[VINS-frontend] before_tracking: " << before_tracking
+		<< "\n[VINS-frontend] after_tracking: " << after_tracking << std::endl;
 
 
     // Outlier removal involves three steps, which forms a close
@@ -717,6 +719,8 @@ void vis_stereo_vins_cpu::trackFeatures()
     removeUnmarkedElements(curr_cam1_points, match_inliers, curr_matched_cam1_points);
 
     after_matching = curr_matched_cam0_points.size();
+
+    std::cout << "[VINS-frontend] after_matching: " << after_matching << std::endl;
 
     vector<unsigned char> static_idx;
     removeDynamicPoints(
@@ -788,6 +792,8 @@ void vis_stereo_vins_cpu::trackFeatures()
 
         ++after_ransac;
     }
+
+    std::cout << "[VINS-frontend] after_ransac: " << after_ransac << std::endl;
 
     // 计算前后两帧特征点的数量
     int prev_feature_num = 0;

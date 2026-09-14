@@ -22,24 +22,25 @@ int hwa_vis::vis_data::add_IMG(const double& t, const string& img0_path, const s
     return 0;
 }
 
-bool hwa_vis::vis_data::load(double& imu_t, double& img_t, IMG_PATH& img_path, const double& imu_ts)
+bool hwa_vis::vis_data::load(double& imu_t, double& img_t, IMG_PATH& img_path, const double& imu_ts, double _dt)
 {
     auto iter = _vecimg.begin();
     auto iter_save = _vecimg.end();
+	double imu_t_adjusted = imu_t - _dt;
 
     for (iter = _vecimg.begin(); iter != _vecimg.end(); iter++) {
 
-        if (std::abs(iter->t - imu_t) <= imu_ts / 2) {
+        if (std::abs(iter->t - imu_t_adjusted) <= imu_ts / 2) {
             img_path = *iter;
-            img_t = iter->t;
+            img_t = iter->t + _dt;
             _vecimg.erase(_vecimg.begin(), iter + 1);
             return true;
         }
 
-        if (imu_t > iter->t + imu_ts / 2)
+        if (imu_t_adjusted > iter->t + imu_ts / 2)
             iter_save = iter;
 
-        if (iter->t - imu_t > imu_ts / 2)
+        if (iter->t - imu_t_adjusted > imu_ts / 2)
             break;
     }
 

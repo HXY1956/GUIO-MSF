@@ -39,6 +39,19 @@ namespace hwa_msf {
 		bool checkKeyframe();
         void StateAugmentation();
         int ProcessOneEpoch() override;
+
+        /**
+        * @brief lidar -> ECEF pose at an arbitrary time inside the sweep
+        *
+        * Same model as checkKeyframe() (backward propagation of the current
+        * INS state with eth.v2dp), evaluated at 't' instead of the sweep stamp.
+        * Used as the pose provider of the sweep motion compensation.
+        */
+        bool _lidarPoseAt(double t, SO3& R_l_e, Triple& t_l_e);
+
+        /// Processing rate limit of the sweeps [Hz] (<= 0 -> every sweep)
+        double _lidar_proc_freq = 2.0;
+        double _last_proc_t = 0.0;
         void AddData(base_data* data) override { _lidardata = dynamic_cast<lidar_data*>(data); };
         bool _init() override { return false; };
         void _feed_back() override;

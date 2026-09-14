@@ -229,6 +229,16 @@ double hwa_set::set_lidar::prior_map_resolution()
     return tmp_double;
 }
 
+double hwa_set::set_lidar::dt_lidar_imu()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("dt_lidar_imu");
+    str_erase(tmp);
+    double tmp_double = 1; // default value
+    if (tmp != "")
+        tmp_double = std::stod(tmp);
+    return tmp_double;
+}
+
 double hwa_set::set_lidar::keyframe_trans_thresh()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("keyframe_trans_thresh");
@@ -515,4 +525,195 @@ std::string hwa_set::set_lidar::proc_mode()
         tmp = "equal_noise";
     }
     return tmp;
+}
+/* ==================================================================
+ * FGO lidar: scan type and feature extraction parameters
+ * ================================================================== */
+hwa_lidar::LIDAR_SCAN_TYPE hwa_set::set_lidar::scan_type()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("scan_type");
+    str_erase(tmp);
+    if (tmp.empty())
+        tmp = "velodyne";
+    return hwa_lidar::str2lidartype(tmp);
+}
+
+int hwa_set::set_lidar::max_edge()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("max_edge");
+    str_erase(tmp);
+    int tmp_int = 150; // default value
+    if (tmp != "")
+        tmp_int = std::stoi(tmp);
+    return tmp_int;
+}
+
+int hwa_set::set_lidar::max_plane()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("max_plane");
+    str_erase(tmp);
+    int tmp_int = 400; // default value
+    if (tmp != "")
+        tmp_int = std::stoi(tmp);
+    return tmp_int;
+}
+
+int hwa_set::set_lidar::feature_knn()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("feature_knn");
+    str_erase(tmp);
+    int tmp_int = 10; // default value
+    if (tmp != "")
+        tmp_int = std::stoi(tmp);
+    return tmp_int;
+}
+
+double hwa_set::set_lidar::feature_voxel_leaf()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("feature_voxel_leaf");
+    str_erase(tmp);
+    double tmp_double = 0.2; // default value
+    if (tmp != "")
+        tmp_double = std::stod(tmp);
+    return tmp_double;
+}
+
+bool hwa_set::set_lidar::intensity_is_time()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("intensity_is_time");
+    str_erase(tmp);
+    bool tmp_bool = false; // default value
+    if (tmp != "")
+        tmp_bool = (tmp == "true" || tmp == "1" || tmp == "yes");
+    return tmp_bool;
+}
+
+int hwa_set::set_lidar::map_keyframe_size()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("map_keyframe_size");
+    str_erase(tmp);
+    int tmp_int = 20; // default value
+    if (tmp != "")
+        tmp_int = std::stoi(tmp);
+    return tmp_int;
+}
+
+double hwa_set::set_lidar::map_search_radius()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("map_search_radius");
+    str_erase(tmp);
+    double tmp_double = 0.5; // default value
+    if (tmp != "")
+        tmp_double = std::stod(tmp);
+    return tmp_double;
+}
+
+int hwa_set::set_lidar::map_display_period()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("map_display_period");
+    str_erase(tmp);
+    int tmp_int = 10; // default: send every 10th map keyframe to the GLFW cloud view
+    if (tmp != "")
+        tmp_int = std::stoi(tmp);
+    return tmp_int;
+}
+
+double hwa_set::set_lidar::lidar_deskew_max_wait()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("lidar_deskew_max_wait");
+    str_erase(tmp);
+    double tmp_double = 0.5; // default value [s]
+    if (tmp != "")
+        tmp_double = std::stod(tmp);
+    return tmp_double;
+}
+
+double hwa_set::set_lidar::lidar_proc_freq()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("lidar_proc_freq");
+    str_erase(tmp);
+    double tmp_double = 2.0; // default value [Hz]
+    if (tmp != "")
+        tmp_double = std::stod(tmp);
+    return tmp_double;
+}
+
+bool hwa_set::set_lidar::use_lidar_factor()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("use_lidar_factor");
+    str_erase(tmp);
+    bool tmp_bool = false; // default value
+    if (tmp != "")
+        tmp_bool = (tmp == "true" || tmp == "1" || tmp == "yes");
+    return tmp_bool;
+}
+/* ==================================================================
+ * FGO lidar: global mapping
+ * ================================================================== */
+std::string hwa_set::set_lidar::global_map_output()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_output");
+    str_erase(tmp);
+    if (tmp.empty())
+        tmp = "map/global_map.pcd";
+    return tmp;
+}
+
+double hwa_set::set_lidar::global_map_store_leaf()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_store_leaf");
+    str_erase(tmp);
+    double v = 0.15; // default value
+    if (tmp != "")
+        v = std::stod(tmp);
+    return v;
+}
+
+double hwa_set::set_lidar::global_map_leaf()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_leaf");
+    str_erase(tmp);
+    double v = 0.10; // default value
+    if (tmp != "")
+        v = std::stod(tmp);
+    return v;
+}
+
+std::string hwa_set::set_lidar::global_map_color()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_color");
+    str_erase(tmp);
+    if (tmp.empty())
+        tmp = "normal";
+    return tmp;
+}
+
+double hwa_set::set_lidar::global_map_ground_cell()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_ground_cell");
+    str_erase(tmp);
+    double v = 20.0; // default: 20 m ground cells for the height colour
+    if (tmp != "")
+        v = std::stod(tmp);
+    return v;
+}
+
+double hwa_set::set_lidar::global_map_max_range()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_max_range");
+    str_erase(tmp);
+    double v = 80.0; // default value
+    if (tmp != "")
+        v = std::stod(tmp);
+    return v;
+}
+
+double hwa_set::set_lidar::global_map_max_points()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_max_points");
+    str_erase(tmp);
+    double v = 0.0; // default value (0 -> library default)
+    if (tmp != "")
+        v = std::stod(tmp);
+    return v;
 }

@@ -10,6 +10,12 @@ namespace hwa_msf {
         TimeStamp = beg;
         keyframe_trans_thresh = dynamic_cast<set_lidar*>(_gset.get())->keyframe_trans_thresh();
         keyframe_rot_thresh = dynamic_cast<set_lidar*>(_gset.get())->keyframe_rot_thresh();
+        // sweep motion compensation: the frame reads the per-point time column
+        // and asks this module for the lidar pose at each point time
+        lidarproc->setPoseLookup([this](double t, SO3& R, Triple& P) {
+            return _lidarPoseAt(t, R, P);
+        });
+        _lidar_proc_freq = dynamic_cast<set_lidar*>(_gset.get())->lidar_proc_freq();
     };
 
     lidarprocesser::lidarprocesser(std::shared_ptr<set_base> gset, std::string site, base_log spdlog, base_data* data, base_time _beg, base_time _end) : baseprocesser(gset, spdlog, site, hwa_base::LIDAR,_beg, _end),
@@ -20,6 +26,10 @@ namespace hwa_msf {
         TimeStamp = beg;
         keyframe_trans_thresh = dynamic_cast<set_lidar*>(_gset.get())->keyframe_trans_thresh();
         keyframe_rot_thresh = dynamic_cast<set_lidar*>(_gset.get())->keyframe_rot_thresh();
+        lidarproc->setPoseLookup([this](double t, SO3& R, Triple& P) {
+            return _lidarPoseAt(t, R, P);
+        });
+        _lidar_proc_freq = dynamic_cast<set_lidar*>(_gset.get())->lidar_proc_freq();
     };
 
     lidarprocesser::~lidarprocesser() {
@@ -27,9 +37,41 @@ namespace hwa_msf {
             _global_map.stop();
     };
 
+    bool lidarprocesser::_lidarPoseAt(double t, SO3& R_l_e, Triple& t_l_e)
+    {
+        if (!_sins)
+            return false;
+
+        // Same model as checkKeyframe(): propagate the current INS state back
+        // to 't' (the sweep is processed at its own stamp, so t >= run_epoch
+        // keeps the propagation short).
+        const double dt = _sins->t - t;
+        Triple BLH = _sins->pos - _sins->eth.v2dp(_sins->vn, dt);
+        Triple XYZ = Geod2Cart(BLH, false);
+
+        const Eigen::Matrix3d& R_i_l = R_lidar_imu.transpose();
+        const Triple& t_l_i = t_lidar_imu;
+        const Eigen::Matrix3d& R_i_n = base_att_trans::q2mat(_sins->qnb);
+        Eigen::Matrix3d R_n_i = R_i_n.transpose();
+        Eigen::Matrix3d R_n_e = Cen(BLH);
+        Eigen::Matrix3d R_e_i = R_n_i * R_n_e.transpose();
+
+        t_l_e = XYZ + R_n_e * R_i_n * t_l_i;
+        R_l_e = (R_i_l * R_e_i).transpose();
+        return true;
+    }
+
     int lidarprocesser::ProcessOneEpoch()
     {
         double run_epoch = TimeStamp.sow() + TimeStamp.dsec();
+
+        // processing rate limit: drop sweeps that arrive too soon (the sensor
+        // may deliver more sweeps than the map needs)
+        if (_lidar_proc_freq > 1e-6 && _last_proc_t > 0.0 &&
+            (run_epoch - _last_proc_t) < 1.0 / _lidar_proc_freq - 1e-6)
+            return NO_MEAS;
+        _last_proc_t = run_epoch;
+
         _lidarframe = lidarproc->PreProcessPointCloud(run_epoch);
 
         if (!use_scan && !use_map && !use_pp)
@@ -117,9 +159,11 @@ namespace hwa_msf {
     bool lidarprocesser::_time_valid(base_time inst)
     {
         double _lidar_t = 0;
-        if(_lidardata->load(inst.sow() + inst.dsec(), _lidar_t, _lidar_path))
+        if (_lidardata->load(inst.sow() + inst.dsec(), _lidar_t, _lidar_path)) {
             TimeStamp = base_time(TimeStamp.gwk(), _lidar_t);
-        return std::abs(inst.diff(TimeStamp)) < _shm->delay;
+            return true;
+        }
+        return false;
     }
 
     bool lidarprocesser::load_data() {

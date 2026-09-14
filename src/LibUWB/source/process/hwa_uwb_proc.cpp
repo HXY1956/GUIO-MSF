@@ -112,7 +112,6 @@ int hwa_uwb::uwb_proc::ProcessOneEpoch(const base_time& now)
     if(!_prepareData(now)) 
         return -1;
     time_update(_get_ts());
-    set_particles();
     if (obs_update(now) == NO_MEAS)
         return -1;
     _write();
@@ -127,7 +126,6 @@ int hwa_uwb::uwb_proc::ProcessBatch(const base_time& beg, const base_time& end)
     bool prtOut = true;
     _now_uwb = beg;
 
-    std::cerr << "Start UWB Processing Filtering: " << _now_uwb.str_ymdhms() << " " << end.str_ymdhms() << std::endl;
     bool time_loop = true;
     while (time_loop)
     {
@@ -212,10 +210,8 @@ int hwa_uwb::uwb_proc::obs_update(const base_time& now)
         _posterioriTest(Hk_uwb, Rk_uwb, rm, Xk_uwb, Pk_uwb, v_norm, vtpv);
         if (_outlierDetect(v_norm, outlier) >= 0) {
             Pk_uwb = P_store;
-            set_particles();
             continue;
         }
-        set_particles();
         P_store = Pk_uwb + 0.75 * Matrix::Identity(3, 3);
         this->_pos -= Xk_uwb.block(0, 0, _dim, 1);
 

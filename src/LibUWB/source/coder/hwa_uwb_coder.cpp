@@ -43,6 +43,16 @@ int hwa_uwb::uwb_coder::decode_data(char* buff, int sz, int& cnt, vector<string>
         decode_simulation(buff, sz, cnt, errmsg);
     }
 
+    map<string, base_data*>::iterator it = _data.begin();
+    while (it != _data.end())
+    {
+        if (it->second->id_type() == base_data::UWBDATA)
+        {
+            ((uwb_data*)it->second)->calRobustScore();
+        }
+        it++;
+    }
+
     return 0;
 }
 
@@ -269,14 +279,17 @@ int hwa_uwb::uwb_coder::decode_viral(char* buff, int sz, int& cnt, vector<string
         ss >> c >> id_int; //stopwatch_time
 
         ss >> c >> str; //distance
-        ss >> c >> str; //coarse_range
-        ss >> c >> str; //filtered_range
         tmp.range = str;
 
+        ss >> c >> str; //coarse_range
+        ss >> c >> str; //filtered_range
+
         ss >> c >> str; //distance_err
+        tmp.noise = str;
+
         ss >> c >> str; //coarse_range_err
         ss >> c >> str; //filtered_range_err
-        tmp.noise = str;
+
         tmp.SNR = -20.0 * log10(tmp.noise);
         tmp.rxRSSI = tmp.SNR - 86.9897;
         tmp.fpRSSI = tmp.SNR - 86.9897;

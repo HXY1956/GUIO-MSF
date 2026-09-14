@@ -7,6 +7,8 @@
 #include <opencv2/imgproc.hpp>
 #include <ceres/ceres.h>
 #include <cmath>
+#include <algorithm>
+#include <iterator>
 #include <iostream>
 #include <chrono>
 
@@ -321,6 +323,55 @@ bool PGPoseGraph::getPoseGraphSnapshot(
     return true;
 }
 
+bool PGPoseGraph::getKeyframePoses(std::vector<PGKeyframePose>& out) const {
+    std::lock_guard<std::mutex> lk(m_queue_);
+    out.clear();
+    out.reserve(kfs_.size());
+    for (const auto& kf : kfs_) {
+        PGKeyframePose p;
+        p.id = kf->id;
+        p.time = kf->time;
+        p.rot = kf->rot;
+        p.pos = kf->pos;
+        p.vio_rot = kf->vio_rot;
+        p.vio_pos = kf->vio_pos;
+        out.push_back(p);
+    }
+    return !out.empty();
+}
+
+bool PGPoseGraph::getPoseCorrectionAt(double time, Eigen::Matrix3d& dR,
+                                      Eigen::Vector3d& dt, double time_tol) const {
+    std::lock_guard<std::mutex> lk(m_queue_);
+    dR = Eigen::Matrix3d::Identity();
+    dt = Eigen::Vector3d::Zero();
+    if (kfs_.empty() || time_tol <= 0.0)
+        return false;
+
+    // kfs_ is appended in time order (pruning only drops from the front), so
+    // the closest keyframe is one of the two neighbours of the lower bound.
+    auto it = std::lower_bound(kfs_.begin(), kfs_.end(), time,
+        [](const std::shared_ptr<PGKeyFrame>& kf, double t) { return kf->time < t; });
+
+    const std::shared_ptr<PGKeyFrame>* best = nullptr;
+    double best_dt = time_tol;
+    if (it != kfs_.end()) {
+        const double d = std::fabs((*it)->time - time);
+        if (d <= best_dt) { best_dt = d; best = &(*it); }
+    }
+    if (it != kfs_.begin()) {
+        auto prev = std::prev(it);
+        const double d = std::fabs((*prev)->time - time);
+        if (d <= best_dt) { best = &(*prev); }
+    }
+    if (best == nullptr)
+        return false;
+
+    const auto& kf = *best;
+    dR = kf->rot * kf->vio_rot.transpose();
+    dt = kf->pos - dR * kf->vio_pos;
+    return true;
+}
 void PGPoseGraph::publishReloResult(const std::shared_ptr<PGKeyFrame>& old_kf) {
     std::lock_guard<std::mutex> lk(m_relo_);
     if (old_kf) {
@@ -873,6 +924,8 @@ void PGPoseGraph::optimizeGraph() {
                    i, old, vg.head<2>().norm(), pg.head<2>().norm());
         }
     }
+
+    ++pose_version_;
 
     // Recompute the raw->corrected drift in the SAME local (z-up) frame so new
     // keyframes and live outputs join the corrected map with a true heading

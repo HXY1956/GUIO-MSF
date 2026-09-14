@@ -425,6 +425,14 @@ namespace hwa_set{
         return res;
     }
 
+    std::string set_ign::init_strategy()
+    {
+        std::string res = _doc.child(XMLKEY_ROOT).child(XMLKEY_IGN).child("Alignment").attribute("InitStrategy").value();
+        str_erase(res);
+        std::transform(res.begin(), res.end(), res.begin(), ::toupper);
+        return res;
+    }
+
     double set_ign::pos_dist()
     {
         double res = _doc.child(XMLKEY_ROOT).child(XMLKEY_IGN).child("Alignment").child("PositionVector").attribute("Value").as_double();
@@ -1105,4 +1113,3 @@ namespace hwa_set{
             return MEAS_TYPE::DEFAULT_MEAS;
     }
 }
-

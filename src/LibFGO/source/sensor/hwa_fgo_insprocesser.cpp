@@ -110,8 +110,6 @@ namespace hwa_fgo {
 
     bool insprocesser::_init()
     {
-        init_par();
-
         if (insdata)
         {
             double start = insdata->beg_obs();
@@ -182,7 +180,7 @@ namespace hwa_fgo {
 
     void insprocesser::_addResidualBlocks(ceres::Problem& problem) {
 
-        //double cost_save = _fgo_info->cost;
+        //double cost_save = cost;
         //std::vector<double> residuals;
         
         for (int i = 0; i < _fgo_info->rover_count; i++)
@@ -207,7 +205,7 @@ namespace hwa_fgo {
 
         //problem.Evaluate(
         //    ceres::Problem::EvaluateOptions(),
-        //    &_fgo_info->cost,
+        //    &cost,
         //    &residuals,
         //    nullptr,
         //    nullptr);
@@ -216,10 +214,10 @@ namespace hwa_fgo {
         //    << std::fixed
         //    << std::setprecision(10)
         //    << "initial bias cost = "
-        //    << _fgo_info->cost - cost_save
+        //    << cost - cost_save
         //    << std::endl;
 
-        //cost_save = _fgo_info->cost;
+        //cost_save = cost;
 
         for (int i = 0; i < _fgo_info->rover_count - 1; i++)
         {
@@ -236,25 +234,25 @@ namespace hwa_fgo {
                     const double w = pre->delta_q.w();
                     double rot_meas = (w > 1.0 ? 0.0 : (w < -1.0 ? 3.141592653589793 : acos(w))) * 2.0;
                     Eigen::Quaterniond qi(_fgo_info->_para_pose[i][6], _fgo_info->_para_pose[i][3],
-                                          _fgo_info->_para_pose[i][4], _fgo_info->_para_pose[i][5]);
+                        _fgo_info->_para_pose[i][4], _fgo_info->_para_pose[i][5]);
                     Eigen::Quaterniond qj(_fgo_info->_para_pose[j][6], _fgo_info->_para_pose[j][3],
-                                          _fgo_info->_para_pose[j][4], _fgo_info->_para_pose[j][5]);
+                        _fgo_info->_para_pose[j][4], _fgo_info->_para_pose[j][5]);
                     Eigen::Quaterniond dq_opt = qi.conjugate() * qj;
                     dq_opt.normalize();
                     const double cw = dq_opt.w();
                     double rot_opt = (cw > 1.0 ? 0.0 : (cw < -1.0 ? 3.141592653589793 : acos(cw))) * 2.0;
                     Eigen::Vector3d dp(_fgo_info->_para_pose[j][0] - _fgo_info->_para_pose[i][0],
-                                       _fgo_info->_para_pose[j][1] - _fgo_info->_para_pose[i][1],
-                                       _fgo_info->_para_pose[j][2] - _fgo_info->_para_pose[i][2]);
+                        _fgo_info->_para_pose[j][1] - _fgo_info->_para_pose[i][1],
+                        _fgo_info->_para_pose[j][2] - _fgo_info->_para_pose[i][2]);
                     //printf("[IMU] pair i=%d j=%d rot_meas=%.5f rot_opt=%.5f dist=%.4f dt=%.4f\n",
                     //       i, j, rot_meas, rot_opt, dp.norm(), pre->sum_dt);
                 }
             }
         
-            //cost_save = _fgo_info->cost;
+            //cost_save = cost;
             //problem.Evaluate(
             //    ceres::Problem::EvaluateOptions(),
-            //    &_fgo_info->cost,
+            //    &cost,
             //    &residuals,
             //    nullptr,
             //    nullptr);
@@ -263,7 +261,7 @@ namespace hwa_fgo {
             //    << std::fixed
             //    << std::setprecision(10)
             //    << "imu preintegration cost [" << i << "] = "
-            //    << _fgo_info->cost - cost_save
+            //    << cost - cost_save
             //    << std::endl;      
         }
     }
@@ -433,7 +431,7 @@ namespace hwa_fgo {
         r << _sins->an.norm(), _sins->vn.norm(), _sins->wnb.norm(), fbib.norm(), wbib.norm();
         _avar.update(r);
         _map_yaw.insert(std::make_pair(_sins->t, _sins->att(2)));
-        if (!_aligned)
+        if (!_coarse_aligned)
         {
             if (wbib.norm() < 0.05 * glv.dps && _avar(3) < 0.5 && _avar(4) < 0.5 * glv.dps)
                 return m_static;
@@ -610,6 +608,10 @@ namespace hwa_fgo {
         _publisher.UpdatePoseGraphPath(ecef_positions, loop_pairs);
     }
 
+    void insprocesser::UpdateLidarMapView(const std::vector<Triple>& ecef_points) {
+        _publisher.UpdateLidarMapCloud(ecef_points);
+    }
+
     std::string insprocesser::output_ins_path() const {
         return (_fins) ? _fins->name() : std::string();
     }
@@ -646,35 +648,14 @@ namespace hwa_fgo {
 
     void insprocesser::_feed_back(const base_posdata::data_pos& _pos, bool flag) {
 
-//#ifdef DEBUG_NEW
-//        std::cout << std::fixed << std::setprecision(6);
-//
-//        std::cout << "================ INS Begin ================" << std::endl;
-//
-//        std::cout << "Position (ECEF) [m] : "
-//            << _sins->pos_ecef(0) << "  "
-//            << _sins->pos_ecef(1) << "  "
-//            << _sins->pos_ecef(2) << std::endl;
-//
-//        std::cout << "Velocity (ECEF) [m/s] : "
-//            << _sins->ve(0) << "  "
-//            << _sins->ve(1) << "  "
-//            << _sins->ve(2) << std::endl;
-//
-//        std::cout << "Attitude (Roll Pitch Yaw) [deg] : "
-//            << _sins->att(0) << "  "
-//            << _sins->att(1) << "  "
-//            << _sins->att(2) << std::endl;
-//
-//        std::cout << "==============================================" << std::endl;
-//#endif
+        double dtime = _fgo_info->_Time[_fgo_info->rover_count - 1] - _sins->t;
 
         Eigen::Quaterniond e_q = Eigen::Quaterniond(_fgo_info->_Rs[_fgo_info->rover_count - 1]);
         e_q.normalized();
         _sins->qeb = base_quat(e_q.w(), e_q.x(), e_q.y(), e_q.z());
         _sins->Ceb = base_att_trans::q2mat(_sins->qeb);
-        _sins->ve = _fgo_info->_Vs[_fgo_info->rover_count - 1];
-        _sins->pos_ecef = _fgo_info->_Ps[_fgo_info->rover_count - 1];
+        _sins->ve = _fgo_info->_Vs[_fgo_info->rover_count - 1] - _sins->ae * dtime;
+        _sins->pos_ecef = _fgo_info->_Ps[_fgo_info->rover_count - 1] - (_sins->ve + _fgo_info->_Vs[_fgo_info->rover_count - 1]) / 2.0 * dtime;
         _sins->eb = _fgo_info->_Bgs[_fgo_info->rover_count - 1];
         _sins->db = _fgo_info->_Bas[_fgo_info->rover_count - 1];
         _sins->qnb = base_att_trans::m2qua(_sins->eth.Cne) * _sins->qeb;
@@ -690,28 +671,5 @@ namespace hwa_fgo {
             _sins->xyz_out = _pos.pos;
         else
 			_sins->xyz_out = _sins->pos_ecef;
-
-//#ifdef DEBUG_NEW
-//        std::cout << std::fixed << std::setprecision(6);
-//
-//        std::cout << "================ INS Feedback ================" << std::endl;
-//
-//        std::cout << "Position (ECEF) [m] : "
-//            << _sins->pos_ecef(0) << "  "
-//            << _sins->pos_ecef(1) << "  "
-//            << _sins->pos_ecef(2) << std::endl;
-//
-//        std::cout << "Velocity (ECEF) [m/s] : "
-//            << _sins->ve(0) << "  "
-//            << _sins->ve(1) << "  "
-//            << _sins->ve(2) << std::endl;
-//
-//        std::cout << "Attitude (Roll Pitch Yaw) [deg] : "
-//            << _sins->att(0) << "  "
-//            << _sins->att(1) << "  "
-//            << _sins->att(2) << std::endl;
-//
-//        std::cout << "==============================================" << std::endl;
-//#endif
     }
 }

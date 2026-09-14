@@ -1289,19 +1289,19 @@ namespace hwa_fgo {
 					//			int amb_para_id = amb_index_start + amb_size;
 					//			amb_col_id[amb_id] = amb_para_id;
 					//			amb_para_col_index.push_back(vector<int> {amb_para_id});
-					//			_amb_manager->addGpara(_all_para_win, amb_id, _fgo_info->_para_amb[amb_id][0]);
-					//			_parameter_blocks.push_back(_fgo_info->_para_amb[amb_id]);
+					//			_amb_manager->addGpara(_all_para_win, amb_id, _para_amb[amb_id][0]);
+					//			_parameter_blocks.push_back(_para_amb[amb_id]);
 					//		}
 					//	}
 					//	map<long, vector<int>> para_index;
 					//	//cout << "para_col_index: " << para_col_index.size() << " id1: " << _rover_count + 1+ id1 << " id2: " << _rover_count + 1+id2 << endl;
-					//	double* addr1 = _fgo_info->_para_amb[amb_id12[0]];
-					//	double* addr2 = _fgo_info->_para_amb[amb_id12[1]];
-					//	para_index[reinterpret_cast<long>(_fgo_info->_para_pose[_node_index])] = pose_para_col_index[0];
+					//	double* addr1 = _para_amb[amb_id12[0]];
+					//	double* addr2 = _para_amb[amb_id12[1]];
+					//	para_index[reinterpret_cast<long>(_para_pose[_node_index])] = pose_para_col_index[0];
 					//	para_index[reinterpret_cast<long>(addr1)] = vector<int>{ amb_col_id[amb_id12[0]] };
 					//	para_index[reinterpret_cast<long>(addr2)] = vector<int>{ amb_col_id[amb_id12[1]] };
 					//	CarrierphaseDDINGFactor* linsf = new CarrierphaseDDINGFactor(dd_iter.time, base_rover_site, param_iter->second, DD_sat_data, _gbias_model, freq_band, lever);
-					//	GNSSResidualBlockInfo* residual_block_info = new GNSSResidualBlockInfo(linsf, NULL, vector<double*> {_fgo_info->_para_pose[_node_index], _fgo_info->_para_amb[amb_id12[0]], _fgo_info->_para_amb[amb_id12[1]]});
+					//	GNSSResidualBlockInfo* residual_block_info = new GNSSResidualBlockInfo(linsf, NULL, vector<double*> {_para_pose[_node_index], _para_amb[amb_id12[0]], _para_amb[amb_id12[1]]});
 					//	gnss_info->addResidualBlockInfo(residual_block_info, para_index);
 					//}
 				}
@@ -1355,6 +1355,64 @@ namespace hwa_fgo {
 		nonref_sat(_nonref_sat.sat())
 	{
 		this->time = _nonref_sat.epoch();
+	}
+
+	bool gnssprocesser::_anchor_alignment(Triple& _dt) {
+
+		int node = 0;
+		_pos_constrain = false;
+		base_time pre_runEpoch = FIRST_TIME;
+
+		while (true) {
+			double _time = _fgo_info->_Time[node];
+			base_time runEpoch = _gobs->load(_site, _time);
+			base_posdata::data_pos _pos;
+
+			if (pre_runEpoch != runEpoch && gnss_proc_pvtflt::ProcessOneEpoch(runEpoch) >= 0) {
+				_get_result(runEpoch, _pos);
+				_dt = _pos.pos - _fgo_info->_Ps[node];
+				return true;
+			}
+			pre_runEpoch = runEpoch;
+		}
+
+		return false;
+	}
+
+	bool gnssprocesser::sampleAbsPosition(const base_time& t, Triple& pos,
+		double& sigma, double& epoch)
+	{
+		// Reuse the existing measurement path so that the PVT filter's
+		// ambiguity / CRD initialisation is exactly the same as during
+		// tracking, then undo its only side effect (the priming of the INS
+		// state) so that the mechanization keeps running untouched.
+		if (!_sins)
+			return false;
+
+		const Triple pos_save = _sins->pos;
+		const Triple vn_save = _sins->vn;
+
+		base_posdata::data_pos res{};
+		MEAS_INFO mi{};
+		const MEAS_TYPE type = _getPOS(t, res, mi);
+
+		_sins->pos = pos_save;
+		_sins->vn = vn_save;
+
+		if (type == MEAS_TYPE::NO_MEAS)
+			return false;
+
+		const double sx = std::sqrt(std::max(1e-6, res.Rpos(0)));
+		const double sy = std::sqrt(std::max(1e-6, res.Rpos(1)));
+		const double sz = std::sqrt(std::max(1e-6, res.Rpos(2)));
+		const double std_iso = std::sqrt((sx * sx + sy * sy + sz * sz) / 3.0);
+		if (!(std_iso > 0.0) || std_iso > 20.0)   // no usable CRD yet
+			return false;
+
+		pos = res.pos;
+		sigma = std_iso;
+		epoch = res.t;
+		return true;
 	}
 
 	int gnssprocesser::ProcessOneEpoch() {
@@ -1434,7 +1492,7 @@ namespace hwa_fgo {
 
 			//problem.Evaluate(
 			//	ceres::Problem::EvaluateOptions(),
-			//	&_fgo_info->cost,
+			//	&cost,
 			//	&residuals,
 			//	nullptr,
 			//	nullptr);
@@ -1443,7 +1501,7 @@ namespace hwa_fgo {
 			//	<< std::fixed
 			//	<< std::setprecision(10)
 			//	<< "range cost [" << i << "] = "
-			//	<< _fgo_info->cost - cost_save
+			//	<< cost - cost_save
 			//	<< std::endl;
 		}
 
@@ -1462,17 +1520,17 @@ namespace hwa_fgo {
 			}
 		}
 
-		//double cost_save = _fgo_info->cost;
+		//double cost_save = cost;
 		//problem.Evaluate(
 		//	ceres::Problem::EvaluateOptions(),
-		//	&_fgo_info->cost,
+		//	&cost,
 		//	&residuals,
 		//	nullptr,
 		//	nullptr);
 
 		//std::cout
 		//	<< "amb cost = "
-		//	<< _fgo_info->cost - cost_save
+		//	<< cost - cost_save
 		//	<< std::endl;
 	}
 

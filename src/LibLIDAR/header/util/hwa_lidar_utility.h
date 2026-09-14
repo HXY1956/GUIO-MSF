@@ -2,6 +2,9 @@
 #define hwa_lidar_utility_h
 
 #include <string>
+#include <cmath>
+#include <functional>
+#include <vector>
 #include "opencv2/opencv.hpp"
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -17,6 +20,150 @@ using CloudType = pcl::PointCloud<PointType>;
 using CloudPtr = CloudType::Ptr;
 using CloudRGBType = pcl::PointCloud<pcl::PointXYZRGB>;
 using CloudRGBPtr = CloudRGBType::Ptr;
+
+// ================================================================
+// Per-point sweep time support (bin files)
+//
+// Some datasets store an extra per-point timestamp after x,y,z,intensity
+// (20 byte records).  It is either an absolute Unix time stamp or an offset
+// from the sweep start; both cases are handled here so that the deskew stage
+// can use the real measurement times instead of an estimate.
+// ================================================================
+namespace hwa_lidar
+{
+    enum LIDAR_POINT_TIME_KIND
+    {
+        LPT_UNKNOWN = 0,
+        LPT_RELATIVE,   ///< seconds from the sweep start
+        LPT_ABSOLUTE    ///< Unix epoch seconds (needs the GPS conversion)
+    };
+
+    /// Unix seconds -> GPS seconds of week, matching the project time base
+    /// (base_time::sow() + dsec()).  'leapsec' is the GPS-UTC offset of the
+    /// dataset (18 s for the data recorded in these projects).
+    inline double unix_to_gps_sow(double t_unix_sec, double leapsec = 18.0)
+    {
+        const double err = 315964800.0;                 // GPS - UTC epoch offset
+        const double t_gps_sec = t_unix_sec - err + leapsec;
+        const double gps_week = std::floor(t_gps_sec / 604800.0);
+        return t_gps_sec - gps_week * 604800.0;
+    }
+
+    /// Difference of two GPS seconds-of-week, unwrapped over the week edge.
+    inline double gps_sow_diff(double t_sow, double t_ref_sow)
+    {
+        double d = t_sow - t_ref_sow;
+        if (d >  302400.0) d -= 604800.0;
+        if (d < -302400.0) d += 604800.0;
+        return d;
+    }
+
+    /// Scale factor + kind of a per-point time column, from its value range.
+    inline double classify_point_time(double vmin, double vmax,
+                                      LIDAR_POINT_TIME_KIND& kind)
+    {
+        const double span = vmax - vmin;
+        if (vmin > 1e17) { kind = LPT_ABSOLUTE; return 1e-9; }   // unix ns
+        if (vmin > 1e14) { kind = LPT_ABSOLUTE; return 1e-6; }   // unix us
+        if (vmin > 1e11) { kind = LPT_ABSOLUTE; return 1e-3; }   // unix ms
+        if (vmin > 1e8)  { kind = LPT_ABSOLUTE; return 1.0;  }   // unix s
+        kind = LPT_RELATIVE;                                     // sweep offset
+        return (span > 1e4) ? 1e-9 : 1.0;                        // ns or s
+    }
+
+    /// Deskew a whole sweep given a lidar->world pose provider.
+    ///
+    /// Every point is measured at t_sweep + t_rel[i]; the point is moved to
+    /// the world frame with the pose of its own measurement time and expressed
+    /// again in the lidar frame of t_ref.  Used by the MSF lidar module (the
+    /// FGO module has the body-frame variant in hwa_lidar_feature.h).
+    /**
+     * @brief Pose ramp of one sweep.
+     *
+     * The pose provider (IMU pre-integration / filter propagation) is
+     * evaluated exactly at the TWO ENDS of the sweep only; the poses of the
+     * points in between are interpolated (linear translation, slerp rotation).
+     * Calling the provider for every point is ~20x slower and unnecessary -
+     * the intra-sweep motion is smooth.
+     */
+    struct sweep_pose_ramp
+    {
+        bool   valid = false;
+        double t_lo = 0.0, t_hi = 0.0;
+        SO3    R_lo = SO3::Identity(), R_hi = SO3::Identity();
+        Triple p_lo = Triple::Zero(), p_hi = Triple::Zero();
+
+        template <typename PoseFn>
+        bool init(const PoseFn& pose, double t_begin, double t_end)
+        {
+            if (t_end <= t_begin)
+                t_end = t_begin + 1e-6;
+            if (!pose(t_begin, R_lo, p_lo))
+                return false;
+            if (!pose(t_end, R_hi, p_hi))
+                return false;
+            t_lo = t_begin;
+            t_hi = t_end;
+            valid = true;
+            return true;
+        }
+
+        /// pose at (t_begin + t_rel)
+        void at(double t_begin, double t_rel, SO3& R, Triple& p) const
+        {
+            const double span = std::max(t_hi - t_lo, 1e-9);
+            double a = (t_begin + t_rel - t_lo) / span;
+            a = (a < 0.0) ? 0.0 : ((a > 1.0) ? 1.0 : a);
+            p = (1.0 - a) * p_lo + a * p_hi;
+            const Eigen::Quaterniond q0(R_lo), q1(R_hi);
+            R = q0.slerp(a, q1).toRotationMatrix();
+        }
+    };
+
+    inline bool lidar_deskew_cloud_world(
+        const CloudPtr& in, const std::vector<double>& t_rel,
+        double t_sweep, double t_ref,
+        const std::function<bool(double, SO3&, Triple&)>& lidar_pose,
+        CloudPtr& out)
+    {
+        if (!in || !lidar_pose || t_rel.size() != in->points.size())
+            return false;
+
+        SO3 R_ref, R_i;
+        Triple t_ref_p, t_i;
+        if (!lidar_pose(t_ref, R_ref, t_ref_p))
+            return false;
+        const SO3 R_ref_T = R_ref.transpose();
+
+        // two provider calls for the whole sweep, the rest is interpolation
+        double tr_lo = t_rel.empty() ? 0.0 : t_rel[0];
+        double tr_hi = tr_lo;
+        for (double v : t_rel) { tr_lo = std::min(tr_lo, v); tr_hi = std::max(tr_hi, v); }
+        sweep_pose_ramp ramp;
+        if (!ramp.init(lidar_pose, t_sweep + tr_lo, t_sweep + tr_hi))
+            return false;
+
+        out = std::make_shared<CloudType>();
+        out->reserve(in->size());
+        for (size_t i = 0; i < in->points.size(); i++)
+        {
+            const PointType& p = in->points[i];
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                continue;
+            ramp.at(t_sweep, t_rel[i], R_i, t_i);
+            const Triple p_l(p.x, p.y, p.z);
+            const Triple p_w = R_i * p_l + t_i;
+            const Triple q = R_ref_T * (p_w - t_ref_p);
+            PointType o = p;
+            o.x = (float)q.x(); o.y = (float)q.y(); o.z = (float)q.z();
+            out->push_back(o);
+        }
+        out->width = (uint32_t)out->size();
+        out->height = 1;
+        out->is_dense = true;
+        return !out->empty();
+    }
+}  // namespace hwa_lidar
 
 namespace hwa_lidar {
 

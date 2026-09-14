@@ -48,6 +48,14 @@ PointCloud vis_stereo_lk_cpu::ProcessBatch()
     eigen2cv(t_cam0_imu, _t_cam0_imu);
     _R_cam1_imu = _R_cam0_imu * _R_cam0_cam1.t();
 
+    if (equalize)
+    {
+        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(3.0, cv::Size(8, 8));
+        clahe->apply(cam0_curr_img, cam0_curr_img);
+        if (!cam1_curr_img.empty())
+            clahe->apply(cam1_curr_img, cam1_curr_img);
+    }
+
     createImagePyramids();
 
     if (isFirstImg)

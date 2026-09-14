@@ -30,6 +30,7 @@ void hwa_ins::ins_publish::UpdateNewState(const ImuState& imu_state)
                 firstFlag_imu = false;
             }
         }
+        _flushPendingLidarMap();
         viewer->SetFrames(std::vector<std::pair<SO3, Triple>>(0));
         std::vector<std::pair<SO3, Triple>> frames;
         Triple Position;
@@ -265,4 +266,39 @@ void hwa_ins::ins_publish::UpdatePoseGraphPath(const std::vector<Triple> &ecef_p
     }
 
     viewer->SetPoseGraphPath(path, loop_pairs);
+}
+
+void hwa_ins::ins_publish::UpdateLidarMapCloud(const std::vector<Triple> &ecef_points)
+{
+    if (viewer == nullptr || ecef_points.empty())
+        return;
+
+    // The viewer works in the local ENU frame anchored at the first IMU
+    // position; ECEF points are far too large for the (single precision)
+    // fixed-function pipeline, so they are rotated into that frame here.
+    if (firstFlag_imu)
+    {
+        _pending_lidar_map.insert(_pending_lidar_map.end(),
+                                  ecef_points.begin(), ecef_points.end());
+        return;
+    }
+
+    VPointCloud local;
+    local.reserve(ecef_points.size());
+    for (const auto &p : ecef_points)
+        local.push_back(R_e_n * (p - _init_imupos));
+    viewer->AddLidarMapCloud(local);
+}
+
+void hwa_ins::ins_publish::_flushPendingLidarMap()
+{
+    if (viewer == nullptr || firstFlag_imu || _pending_lidar_map.empty())
+        return;
+
+    VPointCloud local;
+    local.reserve(_pending_lidar_map.size());
+    for (const auto &p : _pending_lidar_map)
+        local.push_back(R_e_n * (p - _init_imupos));
+    _pending_lidar_map.clear();
+    viewer->AddLidarMapCloud(local);
 }

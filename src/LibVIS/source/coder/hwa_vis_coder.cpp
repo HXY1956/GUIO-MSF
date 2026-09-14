@@ -28,8 +28,8 @@ int hwa_vis::vis_coder::decode_data(char* buff, int sz, int& cnt, vector<string>
 
     int tmpsize = 0;
     string line;
-    string img0_path = "image//img0//data//";
-    string img1_path = "image//img1//data//";
+    string img0_path = "image1//img0//data//";
+    string img1_path = "image1//img1//data//";
 
     while ((tmpsize = base_coder::_getline(line, 0)) >= 0)
     {
@@ -49,10 +49,10 @@ int hwa_vis::vis_coder::decode_data(char* buff, int sz, int& cnt, vector<string>
         double r = std::fmod(time, _ts);
         const double eps = 5e-3;
 
-        if (r > eps && _ts - r > eps) {
-            base_coder::_consume(tmpsize);
-            continue;
-        }
+        //if (r > eps && _ts - r > eps) {
+        //    base_coder::_consume(tmpsize);
+        //    continue;
+        //}
 
         int idx_jpg = path.find("jpg");
         int idx_png = path.find("png");

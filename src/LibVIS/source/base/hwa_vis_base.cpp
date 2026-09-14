@@ -65,6 +65,7 @@ hwa_vis::vis_base::vis_base(hwa_set::set_base* _set, int cam_group_id) :cam_stat
         break;
     }
     clone = dynamic_cast<set_vis*>(_set)->clone_type();
+	dt_cam0_imu = dynamic_cast<set_vis*>(_set)->dt_cam0_imu(cam_group_id);
     readChisquare_test();
     if (usingstereorecity)
     {

@@ -29,6 +29,11 @@ namespace hwa_ins
 
         void SetPointCloud(const VPointCloud &pc);
         void SetPointCloud(const std::vector<VPointCloud> &vpc);
+        // Incremental lidar global-map preview: decimated map keyframe clouds
+        // already expressed in the viewer's local display frame (ENU, z up).
+        // The viewer colours them by height; hiding only skips the drawing.
+        void AddLidarMapCloud(const VPointCloud &points);
+        void ClearLidarMap();
         void SetPlaneCloud(const std::vector<Triple> &_pcs, const std::vector<std::vector<Triple>> & _near_points);
         void AddNewPoint(const Triple &p);
         void AddNewPoint(const std::vector<Triple> &p);
@@ -56,6 +61,11 @@ namespace hwa_ins
         Trajectory mv_pg_trajectory;                    // optimized pose-graph path
         std::vector<std::pair<int, int>> mv_loop_edges; // loop pairs (indices)
         std::vector<VPointCloud> mv_pointCloud;
+        // Incremental lidar map preview, kept in vertex-array form (GL_FLOAT xyz
+        // + GL_UNSIGNED_BYTE rgb): it grows to hundreds of thousands of points,
+        // which immediate-mode drawing cannot serve at interactive rates.
+        std::vector<float> mv_lidar_map_xyz;            // x,y,z triplets
+        std::vector<unsigned char> mv_lidar_map_rgb;    // r,g,b triplets
         std::vector<Triple> pcs;
         std::vector<std::vector<Triple>> near_points;
         std::vector<Frames> mv_frames;

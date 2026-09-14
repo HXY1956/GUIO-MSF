@@ -1,5 +1,7 @@
 #include "hwa_ins_proc_publish.h"
 #include <random>
+#include <cmath>
+#include <cstdint>
 
 void MyPerspective(GLdouble fov, GLdouble aspectRatio, GLdouble zNear, GLdouble zFar);
 void framebuffer_size_callback(GLFWwindow* window, int width, int height);
@@ -24,6 +26,33 @@ bool mb_axis = true;
 bool mb_show_gvio_trajectory = true;   // Display toggle (G): G-VIO raw trajectory
 bool mb_show_pg_trajectory = true;     // Display toggle (P): pose-graph optimized trajectory
 bool mb_show_loop_closure = true;      // Display toggle (L): loop-closure red lines
+bool mb_show_lidar_map = true;         // Display toggle (M): decimated lidar map cloud
+
+// Height ramp of the lidar map preview: local ENU z [m], relative to the first
+// IMU position (the ground lies ~1.7 m below it) -> blue (low) .. red (high).
+double m_lidar_h_lo = -2.0;
+double m_lidar_h_hi = 15.0;
+
+/// Same palette as the saved global map (blue -> cyan -> green -> yellow -> red).
+static float Clamp01(float v) { return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v); }
+
+static void HeightColor(float t, uint8_t& r, uint8_t& g, uint8_t& b)
+{
+    const float h = (1.0f - Clamp01(t)) * 240.0f;
+    const float c = 0.95f;
+    const float x = c * (1.0f - std::fabsf(std::fmodf(h / 60.0f, 2.0f) - 1.0f));
+    const float m = 1.0f - c;
+    float rr = 0.0f, gg = 0.0f, bb = 0.0f;
+    if (h < 60.0f)       { rr = c; gg = x; }
+    else if (h < 120.0f) { rr = x; gg = c; }
+    else if (h < 180.0f) { gg = c; bb = x; }
+    else if (h < 240.0f) { gg = x; bb = c; }
+    else if (h < 300.0f) { rr = x; bb = c; }
+    else                 { rr = c; bb = x; }
+    r = static_cast<uint8_t>(Clamp01(rr + m) * 255.0f);
+    g = static_cast<uint8_t>(Clamp01(gg + m) * 255.0f);
+    b = static_cast<uint8_t>(Clamp01(bb + m) * 255.0f);
+}
 double m_interval = 0.01;
 double m_dist = 5;
 double m_scale = 0.05;
@@ -207,6 +236,21 @@ void hwa_ins::ins_viewer::Run()
         }
 
 
+        // Incremental lidar global-map preview (toggle key M): a decimated set
+        // of map keyframes, drawn from client-side vertex arrays - the cloud
+        // grows to hundreds of thousands of points, which immediate mode cannot
+        // serve at interactive rates.
+        if (mb_show_lidar_map && !mv_lidar_map_xyz.empty())
+        {
+            glPointSize(2.0f);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glEnableClientState(GL_COLOR_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 0, mv_lidar_map_xyz.data());
+            glColorPointer(3, GL_UNSIGNED_BYTE, 0, mv_lidar_map_rgb.data());
+            glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(mv_lidar_map_xyz.size() / 3));
+            glDisableClientState(GL_COLOR_ARRAY);
+            glDisableClientState(GL_VERTEX_ARRAY);
+        }
         if (mb_trajetory)
         {
             // Frame-centering bookkeeping is data-driven and runs regardless
@@ -374,6 +418,8 @@ void hwa_ins::ins_viewer::ClearView()
     mv_pg_trajectory.clear();
     mv_loop_edges.clear();
     mv_pointCloud.clear();
+    mv_lidar_map_xyz.clear();
+    mv_lidar_map_rgb.clear();
 }
 
 void hwa_ins::ins_viewer::SetFrames(const Frames &f)
@@ -406,6 +452,33 @@ void hwa_ins::ins_viewer::SetPointCloud(const std::vector<VPointCloud> &vpc)
 {
     std::unique_lock<std::mutex> lock(m_mutex);
     mv_pointCloud = vpc;
+}
+
+void hwa_ins::ins_viewer::AddLidarMapCloud(const VPointCloud &points)
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    mv_lidar_map_xyz.reserve(mv_lidar_map_xyz.size() + points.size() * 3);
+    mv_lidar_map_rgb.reserve(mv_lidar_map_rgb.size() + points.size() * 3);
+    for (const auto &p : points)
+    {
+        const float t = static_cast<float>((p(2) - m_lidar_h_lo) /
+                                           (m_lidar_h_hi - m_lidar_h_lo));
+        uint8_t r, g, b;
+        HeightColor(t, r, g, b);
+        mv_lidar_map_xyz.push_back(static_cast<float>(p(0)));
+        mv_lidar_map_xyz.push_back(static_cast<float>(p(1)));
+        mv_lidar_map_xyz.push_back(static_cast<float>(p(2)));
+        mv_lidar_map_rgb.push_back(r);
+        mv_lidar_map_rgb.push_back(g);
+        mv_lidar_map_rgb.push_back(b);
+    }
+}
+
+void hwa_ins::ins_viewer::ClearLidarMap()
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    mv_lidar_map_xyz.clear();
+    mv_lidar_map_rgb.clear();
 }
 
 void hwa_ins::ins_viewer::SetPlaneCloud(const std::vector<Triple> &_pcs, const std::vector<std::vector<Triple>> & _near_points)
@@ -603,6 +676,8 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         mb_show_pg_trajectory = !mb_show_pg_trajectory;
     if (key == GLFW_KEY_L && action == GLFW_PRESS)
         mb_show_loop_closure = !mb_show_loop_closure;
+    if (key == GLFW_KEY_M && action == GLFW_PRESS)
+        mb_show_lidar_map = !mb_show_lidar_map;
 
 }
 

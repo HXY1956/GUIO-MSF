@@ -3,6 +3,7 @@
 
 #define XMLKEY_LIDAR "lidar"
 #include "hwa_lidar_utility.h"
+#include "hwa_lidar_feature.h"
 #include "hwa_set_base.h"
 
 using namespace hwa_base;
@@ -84,6 +85,7 @@ namespace hwa_set
         */
         int window_size();
 
+        double dt_lidar_imu();
 
         /**
         * @brief get sharp resolution of map
@@ -187,6 +189,68 @@ namespace hwa_set
         double max_res_norm();
         std::string filter();
         std::string proc_mode();
+
+        /* ---------- FGO lidar: scan type & feature extraction ---------- */
+        /**
+        * @brief scan type of the lidar
+        * @return LIDAR_SCAN_TYPE    velodyne (ring based) / livox (solid state)
+        */
+        hwa_lidar::LIDAR_SCAN_TYPE scan_type();
+
+        /** @brief kept edge (corner) features per sweep */
+        int max_edge();
+
+        /** @brief kept plane (surf) features per sweep */
+        int max_plane();
+
+        /** @brief k-NN neighbourhood size used by the Livox extractor */
+        int feature_knn();
+
+        /** @brief voxel leaf used to spread the Livox features [m] */
+        double feature_voxel_leaf();
+
+        /** @brief whether the intensity column carries the point sweep time */
+        bool intensity_is_time();
+
+        /** @brief number of local-map keyframes kept for data association */
+        int map_keyframe_size();
+
+        /** @brief search radius for the plane / line fit [m] */
+        double map_search_radius();
+
+        /** @brief enable rigid lidar measurement factors in the FGO */
+        bool use_lidar_factor();
+
+        /* ---------- FGO lidar: global mapping ---------- */
+        /** @brief output path of the merged global point cloud */
+        std::string global_map_output();
+
+        /** @brief voxel leaf applied when storing a keyframe cloud [m] */
+        double global_map_store_leaf();
+
+        /** @brief voxel leaf applied when writing the global cloud [m] */
+        double global_map_leaf();
+
+        /** @brief colour mode: height; intensity; normal; sequence */
+        std::string global_map_color();
+
+        /** @brief cell size of the ground grid used by the height colour [m] */
+        double global_map_ground_cell();
+
+        /** @brief take every N-th map keyframe for the GLFW cloud preview */
+        int map_display_period();
+
+        /** @brief max wait [s] for the pose window before a sweep is deskewed anyway */
+        double lidar_deskew_max_wait();
+
+        /** @brief processing rate limit of the lidar sweeps [Hz]; <=0 -> all */
+        double lidar_proc_freq();
+
+        /** @brief range gate of the mapping points [m] */
+        double global_map_max_range();
+
+        /** @brief size_t cap on the map points (0 -> default) */
+        double global_map_max_points();
 
 
     protected:

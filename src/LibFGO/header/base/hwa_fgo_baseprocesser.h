@@ -8,7 +8,6 @@
 #include "hwa_base_time.h"
 #include "hwa_base_data.h"
 #include "hwa_base_posdata.h"
-#include "hwa_base_filter.h"
 #include "hwa_base_preintegration.h"
 #include "hwa_set_base.h"
 #include "hwa_set_ign.h"
@@ -127,6 +126,9 @@ namespace hwa_fgo {
                 return false;
             }
 
+            _accBuf_store = _accBuf;
+            _gyrBuf_store = _gyrBuf;
+
             while (_accBuf.front().first <= t0)
             {
                 _accBuf.pop();
@@ -190,12 +192,32 @@ namespace hwa_fgo {
                     _linear_acceleration_buf[rover_count].push_back(linear_acceleration);
                     _angular_velocity_buf[rover_count].push_back(angular_velocity);
                 }
+                _acc_0_store = _acc_0;
+                _gyr_0_store = _gyr_0;
                 _acc_0 = linear_acceleration;
                 _gyr_0 = angular_velocity;
             }
 
             return true;
         }
+
+        void _delete_pre_integration()
+        {
+            _accBuf = _accBuf_store;
+			_gyrBuf = _gyrBuf_store;
+            _acc_0 = _acc_0_store;
+            _gyr_0 = _gyr_0_store;
+
+            if (_pre_integrations[rover_count])
+                delete _pre_integrations[rover_count];
+            _pre_integrations[rover_count] = nullptr;
+
+            _dt_buf[rover_count].clear();
+            _linear_acceleration_buf[rover_count].clear();
+            _angular_velocity_buf[rover_count].clear();
+
+        }
+
         void slide_window() {
             if (rover_count == _window_size)
             {
@@ -322,8 +344,10 @@ namespace hwa_fgo {
         double _para_amb[NUM_OF_ARC][SIZE_AMB];                    ///carrier-phase ambiguity arc tracked in sliding window 
 
         Eigen::Vector3d _acc_0, _gyr_0;
-        std::queue<std::pair<double, Eigen::Vector3d>> _accBuf;
-        std::queue<std::pair<double, Eigen::Vector3d>> _gyrBuf;
+        Eigen::Vector3d _acc_0_store, _gyr_0_store;
+
+        std::queue<std::pair<double, Eigen::Vector3d>> _accBuf, _accBuf_store;
+        std::queue<std::pair<double, Eigen::Vector3d>> _gyrBuf, _gyrBuf_store;
 
         int rover_count = 0;
         double _pixel_error = 1.0;				///< error of pixel
@@ -340,19 +364,19 @@ namespace hwa_fgo {
 		SOLVER_FLAG _solver_flag = INITIAL;
     };
 
-    class baseprocesser {
+    class baseprocesser{
     public:
         baseprocesser() {};
-        explicit baseprocesser(const baseprocesser& B): 
-        _gset(B._gset), _sins(B._sins), param_of_sins(B.param_of_sins),
-        _spdlog(B._spdlog), _fgo_info(B._fgo_info), _name(B._name), TimeStamp(B.TimeStamp), beg(B.beg),
-        end(B.end), _shm(B._shm) 
+        explicit baseprocesser(const baseprocesser& B) :
+            _gset(B._gset), _sins(B._sins), param_of_sins(B.param_of_sins),
+            _spdlog(B._spdlog), _fgo_info(B._fgo_info), _name(B._name), TimeStamp(B.TimeStamp), beg(B.beg),
+            end(B.end), _shm(B._shm)
         {
         };
         explicit baseprocesser(const baseprocesser& B, SENSOR_NODE node_type) :
             _gset(B._gset), _fgo_info(B._fgo_info), _sins(B._sins), param_of_sins(B.param_of_sins),
             _spdlog(B._spdlog), _name(B._name), TimeStamp(B.TimeStamp), beg(B.beg),
-			end(B.end), _shm(B._shm), _node(node_type)
+            end(B.end), _shm(B._shm), _node(node_type)
         {
         };
         explicit baseprocesser(std::shared_ptr<set_base> gset, base_log spdlog, std::string name, base_time _beg = FIRST_TIME, base_time _end = LAST_TIME) :
@@ -367,7 +391,7 @@ namespace hwa_fgo {
             _gset(gset), _spdlog(spdlog), _name(name), beg(_beg), end(_end), TimeStamp(_beg), _node(node_type),
             _sins(std::make_shared<hwa_ins::ins_obj>(gset.get())),
             _shm(std::make_shared<hwa_ins::ins_scheme>(gset.get())),
-			_fgo_info(std::make_shared<fgo_info>(gset.get())),
+            _fgo_info(std::make_shared<fgo_info>(gset.get())),
             param_of_sins(std::make_shared<base_allpar>())
         {
         };
@@ -376,6 +400,10 @@ namespace hwa_fgo {
         base_time& Time() { return TimeStamp;}
         base_time& _beg() { return beg; }
         base_time& _end() { return end; }
+        /// Shared sliding-window/INS state.  Exposed so that the initializer
+        /// (which owns its workers rather than inheriting from baseprocesser)
+        /// can read the window without duplicating the state.
+        fgo_info* info() const { return _fgo_info.get(); }
         virtual int ProcessOneEpoch() { return 1; };
         virtual void AddData(base_data* data) {};
         virtual void timesynchronization(base_time t) {};
@@ -397,7 +425,7 @@ namespace hwa_fgo {
         };
         bool check_same_node() {
             double curr_t = dTime();
-            if (_fgo_info->rover_count != 0 && fabs(curr_t - _fgo_info->_Time[_fgo_info->rover_count - 1]) < 0.0025) 
+            if (_fgo_info->rover_count != 0 && fabs(curr_t - _fgo_info->_Time[_fgo_info->rover_count - 1]) < 0.0025)
                 return true;
             return false;
         }
@@ -438,11 +466,41 @@ namespace hwa_fgo {
             _fgo_info->_Time[_fgo_info->rover_count] = dTime();
             _fgo_info->new_state_inserted = true;
 
-            _fgo_info->_pre_integration(_fgo_info->_last_pre_integration_time, dTime() + _fgo_info->_para_td[0][0]);
-            _fgo_info->_last_pre_integration_time = dTime() + _fgo_info->_para_td[0][0];
+            _fgo_info->_pre_integration(_fgo_info->_last_pre_integration_time, dTime());
+            _fgo_info->_last_pre_integration_time = dTime();
 
             _fgo_info->rover_count++;
         }
+
+        void _delete_frame_pose()
+        {
+            if (_fgo_info->_Node_index[_node].empty()) return;
+
+            _fgo_info->_Node_index[_node].pop_back();
+
+            for (auto iter : _fgo_info->_Node_index) {
+                if (std::find(iter.second.begin(), iter.second.end(), _fgo_info->rover_count - 1) != iter.second.end())
+                    return;
+            }
+
+            _fgo_info->rover_count--;
+
+            _fgo_info->_Rs[_fgo_info->rover_count].setZero();
+            _fgo_info->_Ps[_fgo_info->rover_count].setZero();
+            _fgo_info->_Vs[_fgo_info->rover_count].setZero();
+            _fgo_info->_Bas[_fgo_info->rover_count].setZero();
+            _fgo_info->_Bgs[_fgo_info->rover_count].setZero();
+            _fgo_info->_Time[_fgo_info->rover_count] = 0;
+            _fgo_info->new_state_inserted = false;
+
+            if (_fgo_info->rover_count > 0)
+                _fgo_info->_last_pre_integration_time = _fgo_info->_Time[_fgo_info->rover_count - 1];
+            else
+                _fgo_info->_last_pre_integration_time = -1;
+
+            _fgo_info->_delete_pre_integration();
+        }
+
         virtual void _fgo_vector_to_double()
         {
             for (int i = 0; i <= _fgo_info->rover_count - 1; i++)
@@ -490,8 +548,17 @@ namespace hwa_fgo {
                     _fgo_info->_para_speed_bias[i][8]);
             }
         }
+        void _refine_frame_pose(const SO3& _R, const Triple& _t)
+        {
+            for(int i = 0; i < _fgo_info->rover_count; i++)
+            {
+                _fgo_info->_Rs[i] = _R * _fgo_info->_Rs[i];
+                _fgo_info->_Ps[i] = _R * _fgo_info->_Ps[i] + _t;
+                _fgo_info->_Vs[i] = _R * _fgo_info->_Vs[i];
+            }
+		}
         void printSlidingWindowStates() const {
-			_fgo_info->printSlidingWindowStates();
+            _fgo_info->printSlidingWindowStates();
         }
         void motion_insert(base_time time, MOTION_TYPE T) {
             _fgo_info->_map_motion.insert(std::make_pair(time, T));
@@ -502,7 +569,6 @@ namespace hwa_fgo {
         const std::vector<int>& _node_index_copy() {
             return _fgo_info->_Node_index[_node];
         }
-        std::shared_ptr<fgo_info> _fgo() { return _fgo_info; }
         std::vector<int>& _node_index() {
             return _fgo_info->_Node_index[_node];
         }
@@ -515,7 +581,7 @@ namespace hwa_fgo {
         std::shared_ptr<ins_obj> _sins;
         std::shared_ptr<ins_scheme> _shm;
         std::shared_ptr<base_allpar> param_of_sins;
-		std::shared_ptr<fgo_info> _fgo_info;
+        std::shared_ptr<fgo_info> _fgo_info;
         std::string _name;
         SENSOR_NODE _node = DEFAULT_NODE;
         base_time TimeStamp = FIRST_TIME;

@@ -638,6 +638,16 @@ double set_uwb::max_res_norm()
     return tmp_double;
 }
 
+double set_uwb::align_window()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_UWB).child_value("align_window");
+    str_erase(tmp);
+    double tmp_double = 0.2; // default value
+    if (tmp != "")
+        tmp_double = std::stod(tmp);
+    return tmp_double;
+}
+
 int set_uwb::max_iter()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_UWB).child_value("max_iter");

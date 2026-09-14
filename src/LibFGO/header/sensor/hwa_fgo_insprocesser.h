@@ -66,6 +66,9 @@ namespace hwa_fgo {
 		// graph's own mutex and handed to the viewer under its mutex.
 		void UpdatePoseGraphView(const std::vector<Eigen::Vector3d>& ecef_positions,
 								 const std::vector<std::pair<int, int>>& loop_pairs);
+		// Append a decimated lidar global-map cloud (ECEF) to the incremental
+		// cloud preview of the GLFW viewer.
+		void UpdateLidarMapView(const std::vector<Triple>& ecef_points);
 		// Resolved path of the per-second INS (.ins) trajectory output file
 		// (used to derive the pose-graph result file name).
 		std::string output_ins_path() const;
@@ -75,7 +78,7 @@ namespace hwa_fgo {
 		void prt_sins(std::ostringstream& os);
 		void write_sins(std::ostringstream& os) { if(_fins) _fins->write(os.str().c_str(), os.str().size()); }
 		ins_data* insdata = nullptr;
-		bool _aligned = false;
+		bool _coarse_aligned = false;
 
 	private:
 		std::vector<Triple> linear_acceleration_buf[(WINDOW_SIZE)];

@@ -73,7 +73,18 @@ namespace hwa_ins
         void UpdatePoseGraphPath(const std::vector<Triple> &ecef_positions,
                                  const std::vector<std::pair<int, int>> &loop_pairs);
 
+        /**
+        * @brief append a decimated lidar global-map cloud (ECEF) to the preview
+        *
+        * The points are rotated into the viewer's local ENU frame here; before
+        * that frame is anchored (first IMU epoch) they are buffered and flushed
+        * by the next UpdateNewState().
+        */
+        void UpdateLidarMapCloud(const std::vector<Triple> &ecef_points);
+
     private:
+        /// rotate the buffered map cloud once the local frame is known
+        void _flushPendingLidarMap();
         
         ins_viewer *viewer=nullptr;                // the core class of trajectory display
         bool firstFlag_imu = true;        // A indicator to determine the value of _init_imupos
@@ -84,6 +95,7 @@ namespace hwa_ins
         //Triple _init_lidarpos;    // transfer the zero of the IMU coordinate
         Triple _init_imupos;    // transfer the zero of the IMU coordinate
         SO3 R_e_n;          // rotation from ECEF frame to ENU frame for first imudata
+        std::vector<Triple> _pending_lidar_map;   // ECEF, waiting for R_e_n
 
         
     };

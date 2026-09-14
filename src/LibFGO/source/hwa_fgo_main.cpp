@@ -348,5 +348,6 @@ int main(int argc, char** argv)
     auto duration = duration_cast<microseconds>(tic_end - tic_start);
     cout << "Spent" << double(duration.count()) * microseconds::period::num / microseconds::period::den << " seconds." << endl;
 
+    return 1;
 }
 

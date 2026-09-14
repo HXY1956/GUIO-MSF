@@ -71,7 +71,11 @@ namespace hwa_fgo {
             return _Qx.matrixR();
         }
 		bool is_last_node() {
-			return _node_index_copy().back() == _fgo_info->rover_count - 1;
+			// Guarded: the node list is empty whenever no GNSS epoch has been
+			// inserted yet (e.g. while a VIO_FIRST window is still running in
+			// its relative frame before the world alignment).
+			const std::vector<int>& nodes = _node_index_copy();
+			return !nodes.empty() && nodes.back() == _fgo_info->rover_count - 1;
 		};
 		base_posdata::data_pos get_posdata() {
 			base_posdata::data_pos pos;
@@ -79,6 +83,25 @@ namespace hwa_fgo {
 			return pos;
 		}
 		bool _getRobustFixedPosition();
+
+		bool _anchor_alignment(Triple& _dt);
+
+		/**
+		 * @brief Run the GNSS PVT filter for one epoch and return the
+		 * antenna (ARP) ECEF position.
+		 *
+		 * Unlike _getPOS() this never touches the INS state, so it is safe
+		 * to call while a sliding window is being propagated.  Used by the
+		 * VIO_FIRST absolute-frame alignment to accumulate the absolute
+		 * track over a horizon longer than the window.
+		 *
+		 * @param[in]  t        requested epoch
+		 * @param[out] pos      antenna ECEF position
+		 * @param[out] sigma    isotropic 1-sigma of pos [m]
+		 * @param[out] epoch    epoch actually solved (snapped to the data)
+		 * @return true when a solution was produced
+		 */
+		bool sampleAbsPosition(const base_time& t, Triple& pos, double& sigma, double& epoch);
 
 		/**
 		 * @brief Remove outlier satellite from current processing

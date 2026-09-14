@@ -477,7 +477,9 @@
 
 <integration Type="GUVI_TCI" Format="VIO;LIO;GI;UI;UVI;GVI;GUI;GUVI" FuseType="Normal" Format="Normal/InEKF" inflation = "1" static = "false">
 
-		<Alignment Type="POS"  Format="OFF/STATIC/POS/VEL/MULTI_ANT/VINS/NONE">
+		<!-- InitStrategy: VIO_FIRST (GVINS-style, visual first then GNSS/UWB align) |
+		     INS_FIRST (IC-GVINS-style, GNSS/UWB+INS first then visual) | omit = legacy -->
+		<Alignment Type="POS" InitStrategy="INS_FIRST" Format="OFF/STATIC/POS/VEL/MULTI_ANT/VINS/NONE">
 		  <PositionVector Value="3" Description="m" />
 		  <VelocityVector Value="3" Description="m/s" />
 		  <CoarseAlignTime Value="300" Description="s" />

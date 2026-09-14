@@ -88,6 +88,21 @@ struct PGLoopResult {
     std::vector<std::pair<Eigen::Vector3d, Eigen::Vector2d>> relo_3d2d;
 };
 
+// Exported keyframe pose pair used by external consumers (e.g. the lidar
+// global map) that have to follow the pose-graph correction.
+//   rot/pos          : current optimized (corrected) body -> ECEF pose
+//   vio_rot/vio_pos  : raw VIO pose snapshot at keyframe birth
+// The 4DoF correction implied by the pair is
+//   dR = rot * vio_rot^T ,  dt = pos - dR * vio_pos
+struct PGKeyframePose {
+    int id = -1;
+    double time = 0.0;
+    Eigen::Matrix3d rot = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d vio_rot = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d vio_pos = Eigen::Vector3d::Zero();
+};
+
 struct PGConfig {
     // BRIEF / FAST (VINS-Mono defaults)
     std::string brief_pattern;         // yml pattern file (compatible with the vocabulary)

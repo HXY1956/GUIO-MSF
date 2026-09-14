@@ -938,6 +938,21 @@ std::string hwa_set::set_vis::vocabulary(int cam_group_id)
     return res;
 }
 
+bool hwa_set::set_vis::force_pose_graph(int cam_group_id)
+{
+    bool res = false;
+    std::string tmp;
+
+    if (!_doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).empty())
+    {
+        tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).child_value("force_pose_graph");
+        str_erase(tmp);
+        if (tmp != "")
+            res = (tmp == "true" || tmp == "1" || tmp == "yes");
+    }
+    return res;
+}
+
 std::string hwa_set::set_vis::brief_pattern(int cam_group_id)
 {
     std::string res;

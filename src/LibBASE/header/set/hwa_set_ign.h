@@ -266,6 +266,16 @@ namespace hwa_set{
 
         std::string start_env();
 
+        /**
+         * @brief Initialization strategy selected in the XML:
+         *   empty/legacy  -> keep the current Alignment Type behaviour;
+         *   "VIO_FIRST"   -> pure VIO first, then align VIO to GNSS/UWB
+         *                    absolute world (GVINS style);
+         *   "INS_FIRST"   -> GNSS/UWB+INS first, visual factors join later
+         *                    (IC-GVINS style).
+         */
+        std::string init_strategy();
+
         double pos_dist();
 
         double vel_norm();

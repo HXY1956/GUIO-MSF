@@ -51,6 +51,39 @@ namespace hwa_lidar
         CloudPtr readKittiBinData(const std::string &in_file);
 
         /**
+        * @brief read lidar pointcloud + per-point sweep time from bin file
+        *
+        * Fixed 22 byte record (little endian, no padding):
+        *   offset  size  type      field
+        *      0     4    float32   x            [m]
+        *      4     4    float32   y            [m]
+        *      8     4    float32   z            [m]
+        *     12     4    float32   intensity
+        *     16     2    uint16    ring         (read, unused downstream)
+        *     18     4    float32   time         [s, offset from the scan stamp]
+        *
+        * The returned time values are seconds and are NOT scaled: they are an
+        * offset from the scan timestamp of the data list (file name), i.e.
+        * point_absolute = scan_timestamp + t_sec[i]  (kind = LPT_RELATIVE).
+        *
+        * @param[in]  in_file       lidar file path
+        * @param[out] t_sec         per-point time offset [s]
+        * @param[out] kind          reference of the returned time values
+        * @retvec PointCloud        point cloud data
+        */
+        CloudPtr readKittiBinData(const std::string &in_file,
+                                  std::vector<double>* t_sec,
+                                  LIDAR_POINT_TIME_KIND* kind);
+
+        /// install the lidar->world pose provider used for motion compensation
+        void setPoseLookup(const std::function<bool(double, SO3&, Triple&)>& f)
+        {
+            _pose_lookup = f;
+        }
+        /// enable/disable the sweep motion compensation of this module
+        void setDeskew(bool on) { _use_deskew = on; }
+
+        /**
         * @brief read lidar pointcloud from txt file
         *
         * @param[in] in_file    lidar file path
@@ -167,6 +200,12 @@ namespace hwa_lidar
         double scanPeriod=0;                    ///< lidar scan period
         double time=0;                            ///< timestamp of the lidar
         dataLIDAR lidar_msg;                    ///< original observation data
+
+        // ---- sweep motion compensation (deskew) ------------------------
+        /// lidar->world pose at an arbitrary sweep time; installed by the
+        /// processer that owns the attitude/position source (MSF lidar module)
+        std::function<bool(double, SO3&, Triple&)> _pose_lookup;
+        bool _use_deskew = true;                 ///< deskew when times are known
     };
 
 }//end of namespace hwa_lidar

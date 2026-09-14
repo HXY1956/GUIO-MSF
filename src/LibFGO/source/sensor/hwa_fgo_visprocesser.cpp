@@ -7,6 +7,64 @@
 using namespace std;
 
 namespace hwa_fgo {
+    namespace {
+        // Mirror of fgo_client's GNSS/UWB decision: with an absolute-position
+        // sensor active, loop closure / pose-graph optimization is disabled
+        // and the VINS initialization has to align its yaw to the absolute
+        // world frame.
+        bool sensorConfigHasAbsolutePos(hwa_set::set_base* gset)
+        {
+            hwa_set::set_ign* ign = dynamic_cast<hwa_set::set_ign*>(gset);
+            if (!ign) return false;
+            const hwa_ins::IGN_TYPE t = ign->_ign_type_();
+            const bool gnss = ign->GNSS() &&
+                (t == hwa_ins::IGN_TYPE::IGN_DEFAULT ||
+                 t == hwa_ins::IGN_TYPE::GUVI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GVI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GI_LCI ||
+                 t == hwa_ins::IGN_TYPE::GLVI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GLI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GULVI_TCI);
+            const bool uwb = ign->UWB() &&
+                (t == hwa_ins::IGN_TYPE::IGN_DEFAULT ||
+                 t == hwa_ins::IGN_TYPE::UVI_TCI ||
+                 t == hwa_ins::IGN_TYPE::UI_LCI ||
+                 t == hwa_ins::IGN_TYPE::UI_TCI ||
+                 t == hwa_ins::IGN_TYPE::ULI_TCI ||
+                 t == hwa_ins::IGN_TYPE::ULVI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GUI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GUVI_TCI ||
+                 t == hwa_ins::IGN_TYPE::GULVI_TCI);
+            return gnss || uwb;
+        }
+
+        // Local ENU-like frame (x=east, y=north, z=up) for an ECEF position.
+        // Geocentric radial is close enough to the geodetic normal for the
+        // short initialization window.
+        Eigen::Matrix3d ecefLocalUpFrameVis(const Eigen::Vector3d& pos_ecef)
+        {
+            const Eigen::Vector3d up = pos_ecef.normalized();
+            Eigen::Vector3d east = Eigen::Vector3d::UnitZ().cross(up);
+            if (east.norm() < 1e-9)
+                east = Eigen::Vector3d::UnitY();
+            east.normalize();
+            const Eigen::Vector3d north = up.cross(east);
+            Eigen::Matrix3d C;
+            C.row(0) = east.transpose();
+            C.row(1) = north.transpose();
+            C.row(2) = up.transpose();
+            return C;
+        }
+
+        double normalizeAngleRad(double a)
+        {
+            while (a > 3.141592653589793) a -= 2.0 * 3.141592653589793;
+            while (a < -3.141592653589793) a += 2.0 * 3.141592653589793;
+            return a;
+        }
+    }
+
     visprocesser::visprocesser(const baseprocesser& B, int ID, base_data* data) : baseprocesser(B, VIS_NODE), cam_group_id(ID),
         vis_base(_gset.get(), ID), imgdata(dynamic_cast<vis_data*>(data)){
         beg.from_secs(dynamic_cast<set_vis*>(_gset.get())->start(cam_group_id));
@@ -51,6 +109,24 @@ namespace hwa_fgo {
         if (!dynamic_cast<set_vis*>(_gset.get())->loop_closure(cam_group_id))
             return;
 
+        if (sensorConfigHasAbsolutePos(_gset.get()))
+        {
+            const bool forced =
+                dynamic_cast<set_vis*>(_gset.get())->force_pose_graph(cam_group_id);
+            if (!forced)
+            {
+                std::cout << "[PG] disabled: GNSS/UWB absolute constraint active "
+                          << "(loop closure & pose-graph optimization off; set "
+                          << "<force_pose_graph> true </force_pose_graph> to override)"
+                          << std::endl;
+                return;
+            }
+            std::cout << "[PG] WARNING: pose graph forced on while GNSS/UWB "
+                      << "absolute constraints are active; loop closure and the "
+                      << "absolute factors will both constrain the global pose"
+                      << std::endl;
+        }
+
 		auto img_proc_ptr = imgproc.get();
 
         posegraph_ = std::make_unique<hwa_pg::PGPoseGraph>();
@@ -73,7 +149,7 @@ namespace hwa_fgo {
     bool visprocesser::_time_valid(base_time inst) {
         double dtime;
         double insdtime = inst.sow() + inst.dsec();
-        if (imgdata->load(insdtime, dtime, get_curr_imgpath(), _shm->delay)) {
+        if (imgdata->load(insdtime, dtime, get_curr_imgpath(), _shm->delay, dt_cam0_imu)) {
             TimeStamp = base_time(TimeStamp.gwk(), dtime);
             return true;
         }
@@ -216,7 +292,7 @@ namespace hwa_fgo {
             int svd_idx = 0;
 
             Eigen::Matrix<double, 3, 4> P0;
-            Eigen::Vector3d t0 = _fgo_info->_Ps[node_i] +_fgo_info->_Rs[node_i] * tic[0];
+            Eigen::Vector3d t0 = _fgo_info->_Ps[node_i] + _fgo_info->_Rs[node_i] * tic[0];
             Eigen::Matrix3d R0 = _fgo_info->_Rs[node_i] * ric[0];
             P0.leftCols<3>() = Eigen::Matrix3d::Identity();
             P0.rightCols<1>() = Eigen::Vector3d::Zero();
@@ -257,7 +333,7 @@ namespace hwa_fgo {
             {
                 imu_j++;
 				int node_j = _node_index_copy()[imu_j];
-                Eigen::Vector3d t1 = _fgo_info->_Ps[node_j] +_fgo_info->_Rs[node_j] * tic[0];
+                Eigen::Vector3d t1 = _fgo_info->_Ps[node_j] + _fgo_info->_Rs[node_j] * tic[0];
                 Eigen::Matrix3d R1 = _fgo_info->_Rs[node_j] * ric[0];
                 Eigen::Vector3d t = R0.transpose() * (t1 - t0);
 				Eigen::Matrix3d R = R0.transpose() * R1; // transform from imu_j to imu_i
@@ -353,8 +429,8 @@ namespace hwa_fgo {
                 const double d = it.second.inv_depth;
                 if (d > 0) { cnt++; sum += d; if (d < mn) mn = d; if (d > mx) mx = d; }
             }
-            if (cnt > 0)
-                printf("[VIS] depth stats cnt=%d avg=%.4f min=%.4f max=%.4f\n", cnt, sum / cnt, mn, mx);
+            //if (cnt > 0)
+            //    printf("[VIS] depth stats cnt=%d avg=%.4f min=%.4f max=%.4f\n", cnt, sum / cnt, mn, mx);
             dbg_call++;
         }
     }
@@ -423,6 +499,11 @@ namespace hwa_fgo {
 		frame_count = _fgo_info->rover_count;
 
         if (initialStructure()) {
+            // With GNSS/UWB absolute constraints the yaw of the pure VINS
+            // solution is observable; rotate the whole window so the VIO
+            // displacement matches the absolute displacement.
+            //if (sensorConfigHasAbsolutePos(_gset.get()))
+            //    alignVinsYawFromAbsoluteMotion();
             align_feedback();
 			resetDepth();
             initializeDepth();
@@ -458,8 +539,8 @@ namespace hwa_fgo {
         _sins->position = Geod2Cart(_sins->pos, false);
 
         for (int i = 0; i < _fgo_info->rover_count; i++) {
-			_fgo_info->_Rs[i] = cam_states[i].orientation * ric[0].transpose();
-			_fgo_info->_Ps[i] = cam_states[i].position - _fgo_info->_Rs[i] * tic[0];
+            _fgo_info->_Rs[i] = cam_states[i].orientation * ric[0].transpose();
+            _fgo_info->_Ps[i] = cam_states[i].position - _fgo_info->_Rs[i] * tic[0];
             _fgo_info->_Vs[i] = cam_states[i].ve;
             _fgo_info->_Bas[i] = Bas[i];
             _fgo_info->_Bgs[i] = Bgs[i];
@@ -473,9 +554,93 @@ namespace hwa_fgo {
         std::cout << "Yaw: " << ypr(0) << "Pitch: " << ypr(1) << "Roll: " << ypr(2) << std::endl;
     }
 
+    void visprocesser::alignVinsYawFromAbsoluteMotion()
+    {
+        const size_t n = cam_states.size();
+        if (n < 2 || n > static_cast<size_t>(_fgo_info->rover_count))
+            return;
+
+        hwa_set::set_ign* ign = dynamic_cast<hwa_set::set_ign*>(_gset.get());
+        const double min_abs_dist = ign ? std::max(ign->pos_dist(), 0.5) : 0.5;
+        const double min_vio_dist = 0.5;
+
+        const Eigen::Vector3d p0 = _fgo_info->_Ps[0];
+        const Eigen::Matrix3d C = ecefLocalUpFrameVis(p0);
+
+        bool have = false;
+        double psi_best = 0.0;
+        double score_best = -1.0;
+        double disp_best = 0.0;
+
+        // find the pair with the most informative horizontal displacement
+        for (size_t i = 0; i < n; i++)
+        {
+            for (size_t j = i + 1; j < n; j++)
+            {
+                const Eigen::Vector3d dA = _fgo_info->_Ps[j] - _fgo_info->_Ps[i];
+                const Eigen::Vector3d dA_l = C * dA;
+                const Eigen::Vector3d dA_h(dA_l.x(), dA_l.y(), 0.0);
+                if (dA_h.norm() < min_abs_dist)
+                    continue;
+
+                auto it_i = cam_states.begin();
+                auto it_j = cam_states.begin();
+                std::advance(it_i, i);
+                std::advance(it_j, j);
+                const Eigen::Vector3d dV = it_j->second.position_b - it_i->second.position_b;
+                const Eigen::Vector3d dV_l = C * dV;
+                const Eigen::Vector3d dV_h(dV_l.x(), dV_l.y(), 0.0);
+                if (dV_h.norm() < min_vio_dist)
+                    continue;
+
+                const double psi = normalizeAngleRad(
+                    std::atan2(dA_h.y(), dA_h.x()) - std::atan2(dV_h.y(), dV_h.x()));
+                const double score = dA_h.norm() * dV_h.norm();
+                if (score > score_best)
+                {
+                    score_best = score;
+                    psi_best = psi;
+                    disp_best = dA_h.norm();
+                    have = true;
+                }
+            }
+        }
+
+        if (!have)
+        {
+            std::cout << "[VINS-YAW] skip yaw alignment to absolute frame: "
+                      << "horizontal displacement too small/absent (< "
+                      << min_abs_dist << " m)" << std::endl;
+            return;
+        }
+
+        // rotate the whole window around the local vertical of the first
+        // absolute position (ECEF rigid transform)
+        const Eigen::Matrix3d Rz = vis_base::ypr2R(
+            Eigen::Vector3d(psi_best * 180.0 / 3.141592653589793, 0.0, 0.0));
+        const Eigen::Matrix3d Rot = C.transpose() * Rz * C;
+
+        for (auto& kv : cam_states)
+        {
+            kv.second.orientation = Rot * kv.second.orientation;
+            kv.second.orientation.normalize();
+            kv.second.position = p0 + Rot * (kv.second.position - p0);
+            kv.second.ve = Rot * kv.second.ve;
+            kv.second.TCI();
+        }
+
+        std::cout << "[VINS-YAW] aligned VIO heading to absolute motion: "
+                  << std::fixed << std::setprecision(3)
+                  << "psi=" << psi_best * 180.0 / 3.141592653589793 << " deg, "
+                  << "disp=" << disp_best << " m" << std::endl;
+    }
+
     int visprocesser::ProcessOneEpoch()
     {
         base_scopedtimer Timer("_processCamEpoch", TimeCostDebugOutFile, imgproc->TimeCostOut);
+
+		double time = TimeStamp.sow() + TimeStamp.dsec();
+
         _pointcloud = imgproc->ProcessBatch();
         _imgproc_count++;
         cam_state_id = cam_next_id++;
@@ -696,12 +861,12 @@ namespace hwa_fgo {
                 //std::cout << "vis coordinate [" << node_i << "]: " << pts_i.transpose() << std::endl;
                 //std::cout << "vis coordinate [" << node_j << "]: " << pts_j.transpose() << std::endl;
 
-                //double cost_save = _fgo_info->cost;
+                //double cost_save = cost;
                 //std::vector<double> residuals;
 
                 //problem.Evaluate(
                 //    ceres::Problem::EvaluateOptions(),
-                //    &_fgo_info->cost,
+                //    &cost,
                 //    &residuals,
                 //    nullptr,
                 //    nullptr);
@@ -710,7 +875,7 @@ namespace hwa_fgo {
                 //    << std::fixed
                 //    << std::setprecision(10)
                 //    << "vis reprojection cost [" << node_i <<"," << node_j << "] = "
-                //    << _fgo_info->cost - cost_save
+                //    << cost - cost_save
                 //    << std::endl;
 
                 f_m_cnt++;

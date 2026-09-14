@@ -1,10 +1,59 @@
 #include "hwa_fgo_uwbprocesser.h"
 #include "hwa_set_ign.h"
 #include "hwa_base_globaltrans.h"
+#include "hwa_fgo_factor_uwb_range.h"
 
 using namespace std;
 
 namespace hwa_fgo{
+    namespace {
+        // --- per-keyframe joint NLOS residual blocks ------------------------
+        // These mirror hwa_uwb::CostFunctor / CostFunctor_xb used by
+        // uwb_proc::nlos_est()/Optimization():
+        //   cost_i = (range_i - ||x - anchor_i|| - mu_i)^2 + gamma_i * |mu_i|
+        struct UwbSdpRangeCost
+        {
+            UwbSdpRangeCost(double gamma,
+                            const Eigen::Vector3d& anchor,
+                            double range)
+                : gamma_(gamma), anchor_(anchor), range_(range) {}
+
+            template <typename T>
+            bool operator()(const T* const x, const T* const mu, T* res) const
+            {
+                const T dx = x[0] - T(anchor_(0));
+                const T dy = x[1] - T(anchor_(1));
+                const T dz = x[2] - T(anchor_(2));
+                const T d = sqrt(dx * dx + dy * dy + dz * dz);
+                res[0] = (T(range_) - d - mu[0]) * (T(range_) - d - mu[0]) +
+                          T(gamma_) * ceres::abs(mu[0]);
+                return true;
+            }
+
+            double gamma_;
+            Eigen::Vector3d anchor_;
+            double range_;
+        };
+
+        // position prior used when <pred_constraint> is on
+        // (mirror of CostFunctor_xb)
+        struct UwbSdpXPrior
+        {
+            UwbSdpXPrior(double alpha, const Eigen::Vector3d& x0)
+                : alpha_(alpha), x0_(x0) {}
+            template <typename T>
+            bool operator()(const T* const x, T* res) const
+            {
+                res[0] = T(alpha_) * (ceres::abs(x[0] - T(x0_(0))) +
+                                      ceres::abs(x[1] - T(x0_(1))) +
+                                      ceres::abs(x[2] - T(x0_(2))));
+                return true;
+            }
+            double alpha_;
+            Eigen::Vector3d x0_;
+        };
+    }
+
     uwbprocesser::uwbprocesser(const baseprocesser& B, base_data* data) : baseprocesser(B, UWB_NODE), uwb_proc(_gset.get(), _name, data) {
         make_dir("output\\range.txt");
         make_dir("output\\position.txt");
@@ -22,6 +71,9 @@ namespace hwa_fgo{
         end.from_secs(dynamic_cast<set_uwb*>(_gset.get())->end());
         TimeStamp = beg;
         lever = dynamic_cast<set_ign*>(_gset.get())->uwb_lever();
+        kUwbAlignWindow = dynamic_cast<set_uwb*>(_gset.get())->align_window();
+        kUwbSkip = 2 * kUwbAlignWindow;
+        uwbdata->printNlosMeasurements();
     };
 
     uwbprocesser::uwbprocesser(std::shared_ptr<set_base> gset, std::string site, base_log spdlog, base_data* data, base_time _beg, base_time _end) : baseprocesser(gset, spdlog, site, UWB_NODE, _beg, _end), uwb_proc(gset.get(), site, data)
@@ -42,6 +94,9 @@ namespace hwa_fgo{
         end.from_secs(dynamic_cast<set_uwb*>(_gset.get())->end());
         TimeStamp = beg;
         lever = dynamic_cast<set_ign*>(_gset.get())->uwb_lever();
+        kUwbAlignWindow = dynamic_cast<set_uwb*>(_gset.get())->align_window();
+        kUwbSkip = 2 * kUwbAlignWindow;
+        uwbdata->printNlosMeasurements();
     };
 
     uwbprocesser::~uwbprocesser() {
@@ -118,116 +173,702 @@ namespace hwa_fgo{
         return true;
     }
 
-    int uwbprocesser::_setMeas()
-    {
-        hwa_map_id_uwbnode uwb_epo = _get_uwb_epo();
-        int valid_num = 0, obs_crt = 0;
-        std::map<std::string, Triple> base_info = _get_anchor_info();
-        UWB_WEIGHT wgt_type = _get_wgt_type();
-        Triple pos_uwb_ecef = _sins->pos_ecef + _sins->Ceb * lever;
-        double x = pos_uwb_ecef(0), y = pos_uwb_ecef(1), z = pos_uwb_ecef(2);
-        Matrix H0 = Matrix::Zero(1, 3);
-        anchorname.clear();
-        for (auto it = uwb_epo.begin(); it != uwb_epo.end(); it++)
-        {
-            anchorname.push_back(base_info.find(it->first)->first);
-
-            if (_outfile["position"].is_open()) {
-                _outfile["position"] << TimeStamp.sod() << " " << base_info.find(it->first)->first << " " << it->second.range << " " << std::setiosflags(std::ios::fixed) << std::setprecision(4) << pos_uwb_ecef.transpose();
-                _outfile["position"] << std::setiosflags(std::ios::fixed) << std::setprecision(4) << " "
-                    << pow(meas_range_std * sqrt(pow(10.0, -(it->second.SNR) / 10.0)), 2) << std::endl;
-            }
-            else {
-                std::cerr << "Unable to open file" << std::endl;
-            }
-
-            Triple base_crd_vector = base_info.find(it->first)->second;
-            double dist = (pos_uwb_ecef - base_crd_vector).norm();
-            double xu = base_crd_vector(0), yu = base_crd_vector(1), zu = base_crd_vector(2);
-
-            H0 = (pos_uwb_ecef - base_crd_vector).transpose() / dist;
-            _sins->Zk(obs_crt, 0) = it->second.range - dist;
-
-            if (_outfile["range"].is_open()) {
-                _outfile["range"] << std::setiosflags(std::ios::fixed) << std::setprecision(4) << TimeStamp.sod() 
-                    << " " << base_info.find(it->first)->first << " " << _sins->Zk(obs_crt, 0) << " " << pos_uwb_ecef.transpose()
-                    << " " << base_crd_vector.transpose() << " " << it->second.range << " " << dist << std::endl;
-            }
-
-            _sins->Hk.block(obs_crt, 6, 1, 3) = -H0;
-            _sins->Hk.block(obs_crt, 0, 1, 3) = -H0 * hwa_base::askew(_sins->Ceb * lever);
-
-            //Rk
-            switch (wgt_type)
-            {
-            case hwa_uwb::UWB_WEIGHT::EQUAL:
-                _sins->Rk(obs_crt, obs_crt) = pow(meas_range_std, 2);
-                break;
-            case hwa_uwb::UWB_WEIGHT::SNR:
-                _sins->Rk(obs_crt, obs_crt) = pow(meas_range_std * sqrt(pow(10.0, -(it->second.SNR) / 10.0)), 2);
-                break;
-            case hwa_uwb::UWB_WEIGHT::ANTIRANGE:
-                _sins->Rk(obs_crt, obs_crt) = 1e-2;
-                break;
-            case hwa_uwb::UWB_WEIGHT::SUCCESSRATE:
-                _sins->Rk(obs_crt, obs_crt) = 1 / pow(it->second.successrate * 5, 2);
-                break;
-            default:
-                break;
-            }
-
-            auto index = find(_nlos.begin(), _nlos.end(), it->first);
-            if (index != _nlos.end())
-            {
-                _sins->Rk(obs_crt, obs_crt) = _sins->Rk(obs_crt, obs_crt) * barrior;
-            }
-
-            obs_crt++;
-            valid_num++;
-            valid_node.push_back(it->first);
-        }
-        return valid_num;
-    }
-
     bool uwbprocesser::load_data() {
         return _prepareData(TimeStamp);
     }
 
-    int uwbprocesser::ProcessOneEpoch()
+    double uwbprocesser::_rangeStd(const hwa_uwb::UWB_NODE& node)
     {
-        valid_node.clear();
-        int dim = _sins->Pk.rows();
-        nr = _get_nr();
-        _sins->Pk_Sav = _sins->Pk;
-        _sins->Hk = Matrix::Zero(nr, dim);
-        _sins->Zk = Vector::Zero(nr);
-        _sins->Rk = Matrix::Zero(nr, nr);
-        _sins->Xk = Vector::Zero(dim);
-        int valid_num = _setMeas();
-        if (valid_num == 0) 
-            return NO_MEAS;
+        double sigma = meas_range_std;
+        switch (_get_wgt_type())
+        {
+        case hwa_uwb::UWB_WEIGHT::EQUAL:
+            sigma = meas_range_std;
+            break;
+        case hwa_uwb::UWB_WEIGHT::SNR:
+        {
+            double w = pow(10.0, -node.SNR / 10.0);
+            w = std::max(1.0, std::min(w, 1e4));
+            sigma = meas_range_std * sqrt(w);
+            break;
+        }
+        case hwa_uwb::UWB_WEIGHT::ANTIRANGE:
+            sigma = 0.1;
+            break;
+        case hwa_uwb::UWB_WEIGHT::SUCCESSRATE:
+            sigma = node.successrate > 1e-6 ? 1.0 / (node.successrate * 5.0) : 10.0;
+            break;
+        default:
+            sigma = meas_range_std;
+            break;
+        }
+        sigma = std::max(best_range_std, std::min(sigma, 5.0));
+        return sigma;
+    }
 
-        Matrix Kkm;
-        Vector v_norm;
-        Vector X_sav = _sins->Xk;
-        int outlier_index = -1;
-        int outlier = -1;
-        double vtpv = 0.0, lambda;
+    bool uwbprocesser::_predictRange(const Eigen::Vector3d& Pk,
+                                     const Eigen::Vector3d& Vk,
+                                     const Eigen::Matrix3d& Rk,
+                                     double dt,
+                                     const Eigen::Vector3d& anchor_ecef,
+                                     double& pred) const
+    {
+        Eigen::Vector3d tag_ecef = Pk + Vk * dt + Rk * lever;
+        pred = (tag_ecef - anchor_ecef).norm();
+        return pred > 0.0;
+    }
 
-        //Estimate Nlos;
-        Triple pos_uwb_ecef = _sins->pos_ecef + _sins->Ceb * lever;
-        _extract_value();
-        if (SDP) {
-            std::vector<double> mu(valid_num, 0.0);
-            nlos_est(mu, pos_uwb_ecef);
-            CrtRange = IniRange;
-            for (int i = 0; i < _sins->Zk.size(); i++) {
-                _sins->Zk[i] -= mu[i];
-                CrtRange[i] = IniRange[i] - mu[i];
+    double uwbprocesser::_interpRangeTo(double t_target,
+        const std::vector<std::pair<double, double>>& points,
+        const std::vector<double>& sigmas,
+        double& out_sigma,
+        bool& ok) const
+    {
+        ok = false;
+        out_sigma = 0.0;
+        if (points.size() < 2) return 0.0;
+
+        // ---- 1. 去重：时间戳相同则对 range 与 sigma 一起平均 ----
+        std::vector<std::pair<double, double>> pts;
+        std::vector<double> sig;
+        pts.reserve(points.size());
+        sig.reserve(points.size());
+
+        for (size_t k = 0; k < points.size(); ++k)
+        {
+            double s = (k < sigmas.size()) ? sigmas[k] : 0.0;
+
+            if (!pts.empty() && fabs(pts.back().first - points[k].first) < 1e-9)
+            {
+                // 简单平均（若需按方差加权可换成 1/sigma^2 加权）
+                pts.back().second = 0.5 * (pts.back().second + points[k].second);
+                sig.back() = 0.5 * (sig.back() + s);
+            }
+            else
+            {
+                pts.emplace_back(points[k].first, points[k].second);
+                sig.push_back(s);
+            }
+        }
+        if (pts.size() < 2) return 0.0;
+
+        // ---- 2. 两样本：线性插值 + 方差传播 ----
+        if (pts.size() == 2)
+        {
+            double t0 = pts[0].first, t1 = pts[1].first;
+            double dt01 = t1 - t0;
+
+            double r, w;
+            if (fabs(dt01) < 1e-9)
+            {
+                r = 0.5 * (pts[0].second + pts[1].second);
+                w = 0.5;
+            }
+            else
+            {
+                w = (t_target - t0) / dt01;
+                r = pts[0].second + (pts[1].second - pts[0].second) * w;
+            }
+
+            // 方差传播
+            double s0 = sig[0], s1 = sig[1];
+            out_sigma = std::sqrt((1.0 - w) * (1.0 - w) * s0 * s0
+                + w * w * s1 * s1);
+
+            if (r > 0.0 && r < 500.0 && std::isfinite(r))
+            {
+                ok = true;
+                return r;
+            }
+            out_sigma = 0.0;
+            return 0.0;
+        }
+
+        // ---- 3. n > 2：拉格朗日多项式（最多 5 个最近样本）----
+        const size_t kMaxDegree = 5;
+        size_t n = pts.size();
+        size_t keep = std::min(n, kMaxDegree);
+        size_t beg = (n > keep) ? (n - keep) : 0;
+
+        std::vector<std::pair<double, double>> sel(pts.begin() + beg, pts.begin() + beg + keep);
+        std::vector<double>                   selSig(sig.begin() + beg, sig.begin() + beg + keep);
+
+        double lag = 0.0;
+        double var = 0.0;                 // 用方差累加，最后开方
+
+        for (size_t i = 0; i < sel.size(); ++i)
+        {
+            double li = 1.0;
+            for (size_t j = 0; j < sel.size(); ++j)
+            {
+                if (i == j) continue;
+                li *= (t_target - sel[j].first) / (sel[i].first - sel[j].first);
+            }
+            lag += li * sel[i].second;
+            var += li * li * selSig[i] * selSig[i];
+        }
+
+        if (lag > 0.0 && lag < 500.0 && std::isfinite(lag))
+        {
+            out_sigma = std::sqrt(var);
+            ok = true;
+            return lag;
+        }
+
+        out_sigma = 0.0;
+        return 0.0;
+    }
+
+    int uwbprocesser::alignKeyframeUwb(double t_kf, int node_index)
+    {
+        if (uwbdata == nullptr)
+            return 0;
+        if (node_index < 0 || node_index >= _fgo_info->rover_count)
+            return 0;
+
+        std::map<std::string, hwa_uwb_sample_series> samples;
+
+        if(t_kf - _preMeasTime < kUwbSkip)
+            return 0;
+
+        if (!uwbdata->loadRangeSamples(t_kf - kUwbAlignWindow, t_kf + kUwbAlignWindow, samples))
+            return 0;
+
+        _preMeasTime = t_kf;
+
+        std::map<std::string, Triple> anchor_info = _get_anchor_info();
+
+        // estimate_nlos=true runs the joint per-keyframe NLOS (SDP-style)
+        // cleaning; otherwise keep the plain INS-prediction path untouched.
+        if (SDP)
+            return _alignKeyframeUwbSdp(t_kf, node_index, samples, anchor_info);
+        return _alignKeyframeUwbSimple(t_kf, node_index, samples, anchor_info);
+    }
+
+    int uwbprocesser::_alignKeyframeUwbSimple(
+        double t_kf, int node_index,
+        const std::map<std::string, hwa_uwb_sample_series>& samples,
+        const std::map<std::string, Triple>& anchor_info)
+    {
+        Eigen::Vector3d Pk = _fgo_info->_Ps[node_index];
+        Eigen::Vector3d Vk = _fgo_info->_Vs[node_index];
+        Eigen::Matrix3d Rk = _fgo_info->_Rs[node_index];
+        const double t_consume = t_kf + kUwbAlignWindow;
+
+        double outlier_thresh = max_res_norm > 0.0 ? max_res_norm : 4.0;
+        outlier_thresh = std::max(outlier_thresh, 3.0 * meas_range_std);
+
+        int added = 0;
+        for (const auto& per_anchor : samples)
+        {
+            const std::string& anchor_id = per_anchor.first;
+            const hwa_uwb_sample_series& series = per_anchor.second;
+
+            // Anchor without known coordinates can not be used; consume the
+            // samples so they are not re-scanned at every later keyframe.
+            auto ai = anchor_info.find(anchor_id);
+            if (ai == anchor_info.end())
+            {
+                // never usable: consume the samples so they are not re-scanned
+                // at every later keyframe
+                uwbdata->eraseBefore(anchor_id, t_consume);
+                continue;
+            }
+            Eigen::Vector3d anchor_ecef(ai->second(0), ai->second(1), ai->second(2));
+
+            // 1) INS-pose-based outlier rejection
+            std::vector<std::pair<double, double>> valid;   // (t, range)
+            std::vector<double> valid_sigma;
+            for (const auto& s : series)
+            {
+                double dt_s = s.first - t_kf;
+                double pred = 0.0;
+                _predictRange(Pk, Vk, Rk, dt_s, anchor_ecef, pred);
+
+                if (fabs(s.second.range - pred) <= outlier_thresh || !s.second.isNlos)
+                {
+                    valid.emplace_back(s.first, s.second.range);
+                    valid_sigma.push_back(_rangeStd(s.second));
+                }
+            }
+
+            // 2/3) interpolate to the keyframe time or keep a single sample
+            UwbFactorObs obs;
+            obs.node = node_index;
+            obs.anchor = anchor_id;
+            obs.anchor_ecef = anchor_ecef;
+            obs.samples_used = static_cast<int>(valid.size());
+
+            if (valid.empty())
+            {
+                uwbdata->eraseBefore(anchor_id, t_consume);
+                continue;
+            }
+
+            if (valid.size() == 1)
+            {
+                obs.range = valid[0].second;
+                obs.dt = valid[0].first - t_kf;   // <= 0
+                obs.sigma = valid_sigma[0];
+            }
+            else
+            {
+                bool interp_ok = false;
+                double sigma;
+                double range_kf = _interpRangeTo(t_kf, valid, valid_sigma, sigma, interp_ok);
+                if (!interp_ok)
+                {
+                    uwbdata->eraseBefore(anchor_id, t_consume);
+                    continue;
+                }
+                //double pred_kf = 0.0;
+                //_predictRange(Pk, Vk, Rk, 0.0, anchor_ecef, pred_kf);
+                //if (fabs(range_kf - pred_kf) > outlier_thresh)
+                //{
+                //    uwbdata->eraseBefore(anchor_id, t_consume);
+                //    continue;
+                //}
+                obs.range = range_kf;
+                obs.dt = 0.0;              // already at the keyframe time
+                obs.sigma = sigma;
+            }
+
+            uwb_factor_obs_.push_back(obs);
+            added++;
+
+            uwbdata->eraseBefore(anchor_id, t_consume);
+        }
+
+        if (added > 0)
+        {
+            std::cout << "[UWB] keyframe t=" << std::fixed << std::setprecision(3)
+                      << t_kf << " node=" << node_index
+                      << " aligned factors=" << added << std::endl;
+        }
+        return added;
+    }
+
+    int uwbprocesser::_alignKeyframeUwbSdp(
+        double t_kf, int node_index,
+        const std::map<std::string, hwa_uwb_sample_series>& samples,
+        const std::map<std::string, Triple>& anchor_info)
+    {
+        const double t_consume = t_kf + kUwbAlignWindow;
+        Eigen::Vector3d Pk = _fgo_info->_Ps[node_index];
+        Eigen::Vector3d Vk = _fgo_info->_Vs[node_index];
+        Eigen::Matrix3d Rk = _fgo_info->_Rs[node_index];
+        const Eigen::Vector3d x0 = Pk + Rk * lever;
+
+        double outlier_thresh = max_res_norm > 0.0 ? max_res_norm : 4.0;
+        outlier_thresh = std::max(outlier_thresh, 3.0 * meas_range_std);
+        // loose physical gate: gross errors never reach the NLOS estimator
+        const double gross_gate = std::max(12.0, 3.0 * outlier_thresh);
+
+        struct Cand
+        {
+            std::string id;
+            Eigen::Vector3d anchor;
+            double range_meas = 0.0;   // range kept for the graph factor
+            double range_kf = 0.0;     // range referred to the keyframe time
+            double sigma = 1.0;
+            double dt = 0.0;           // measurement time - keyframe time
+        };
+        std::vector<Cand> cands;
+        std::vector<std::string> seen_anchors;
+
+        for (const auto& per_anchor : samples)
+        {
+            const std::string& anchor_id = per_anchor.first;
+            const hwa_uwb_sample_series& series = per_anchor.second;
+            seen_anchors.push_back(anchor_id);
+            auto ai = anchor_info.find(anchor_id);
+            if (ai == anchor_info.end())
+                continue;
+            const Eigen::Vector3d anchor_ecef(ai->second(0), ai->second(1), ai->second(2));
+
+            // same physical gating as the legacy pre-process (SNR/range), plus
+            // an INS-based gross-error gate; moderate NLOS biases are kept so
+            // that the joint estimator below can separate them.
+            std::vector<std::pair<double, double>> valid;
+            std::vector<double> sigmas;
+            for (const auto& s : series)
+            {
+                if (s.second.range > range_lim || s.second.SNR < snr_lim)
+                    continue;
+                double dt_s = s.first - t_kf;
+                double pred = 0.0;
+                _predictRange(Pk, Vk, Rk, dt_s, anchor_ecef, pred);
+                if (fabs(s.second.range - pred) > gross_gate && s.second.isNlos)
+                    continue;
+                valid.emplace_back(s.first, s.second.range);
+                sigmas.push_back(_rangeStd(s.second));
+            }
+            if (valid.empty())
+                continue;
+
+            Cand c;
+            c.id = anchor_id;
+            c.anchor = anchor_ecef;
+
+            if (valid.size() == 1)
+            {
+                // single sample: keep it at its own time; only the virtual
+                // keyframe range is computed with the velocity correction.
+                c.range_meas = valid[0].second;
+                c.dt = valid[0].first - t_kf;
+                const Eigen::Vector3d dir = anchor_ecef - x0;
+                const double d = dir.norm();
+                if (d > 1e-9)
+                    c.range_kf = c.range_meas - (dir / d).dot(Vk * c.dt);
+                else
+                    c.range_kf = c.range_meas;
+            }
+            else
+            {
+                bool ok = false;
+                double sigma;
+                double range_kf = _interpRangeTo(t_kf, valid, sigmas, sigma, ok);
+                if (!ok)
+                    continue;
+                c.range_kf = c.range_meas = range_kf;
+                c.dt = 0.0;
+                c.sigma = sigma;
+            }
+            cands.push_back(c);
+        }
+
+        // a joint NLOS estimate needs at least three anchors; otherwise fall
+        // back to the plain per-anchor path.
+        if (cands.size() < 3)
+            return _alignKeyframeUwbSimple(t_kf, node_index, samples, anchor_info);
+
+        // ---- joint NLOS bias estimation (mirror of nlos_est/Optimization) --
+        const size_t n = cands.size();
+        std::vector<double> res0(n, 0.0);       // raw per-anchor residuals
+        double max_res = 0.0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            res0[i] = fabs(cands[i].range_kf - (x0 - cands[i].anchor).norm());
+            max_res = std::max(max_res, res0[i]);
+        }
+        std::vector<double> norm_res(n, 0.0);   // normalized residuals
+        if (max_res > 1e-9)
+            for (size_t i = 0; i < n; ++i)
+                norm_res[i] = res0[i] / max_res;
+
+        // adaptive per-anchor penalty gamma_i (same switch as Optimization)
+        std::vector<double> gamma_i(n, 1.0);
+        for (size_t i = 0; i < n; ++i)
+        {
+            switch (penal)
+            {
+            case hwa_uwb::PenalType::EXP:
+                gamma_i[i] = gama * exp(-exp_parameter * norm_res[i]);
+                break;
+            case hwa_uwb::PenalType::LINEAR:
+                gamma_i[i] = norm_res[i] > 1e-6 ? gama / norm_res[i] : 1e4;
+                break;
+            case hwa_uwb::PenalType::LOG:
+                gamma_i[i] = gama / log(1.0 + norm_res[i] + log_parameter);
+                break;
+            case hwa_uwb::PenalType::SIGMOID:
+            default:
+            {
+                if (res0[i] < sigmoid_threshold)
+                {
+                    const double ratio = std::max(res0[i] / sigmoid_threshold, 1e-9);
+                    gamma_i[i] = gama * exp(sigmoid_parameter / ratio - sigmoid_parameter);
+                    gamma_i[i] = std::min(1e4, gamma_i[i]);
+                }
+                else
+                {
+                    const double ratio = res0[i] / sigmoid_threshold;
+                    gamma_i[i] = gama * exp(-sigmoid_parameter * ratio + sigmoid_parameter);
+                    gamma_i[i] = std::max(1e-4, gamma_i[i]);
+                }
+                break;
+            }
             }
         }
 
-        return UWB_MEAS;
+        // nlos_est() starts mu from an arithmetic sequence 0..residual and
+        // keeps the best combination.  Enumerating all combinations per
+        // keyframe is too expensive, so the two endpoints (LOS start and
+        // full-bias start) are solved and the lower-cost one is kept.
+        auto runSolve = [&](const std::vector<double>& mu_init) {
+            std::vector<double> mu_local = mu_init;    // size n, stable address
+            double x_local[3] = { x0.x(), x0.y(), x0.z() };
+
+            ceres::Problem problem;
+            problem.AddParameterBlock(x_local, 3);
+            for (size_t i = 0; i < n; ++i)
+            {
+                problem.AddParameterBlock(&mu_local[i], 1);
+                ceres::CostFunction* cf =
+                    new ceres::AutoDiffCostFunction<UwbSdpRangeCost, 1, 3, 1>(
+                        new UwbSdpRangeCost(gamma_i[i], cands[i].anchor,
+                                            cands[i].range_kf));
+                problem.AddResidualBlock(cf, nullptr, x_local, &mu_local[i]);
+            }
+            if (pred_constraint && penal != hwa_uwb::PenalType::EXP)
+            {
+                ceres::CostFunction* prior =
+                    new ceres::AutoDiffCostFunction<UwbSdpXPrior, 1, 3>(
+                        new UwbSdpXPrior(alpha, x0));
+                problem.AddResidualBlock(prior, nullptr, x_local);
+            }
+
+            ceres::Solver::Options options;
+            options.linear_solver_type = ceres::DENSE_QR;
+            options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
+            options.max_num_iterations = 80;
+            options.function_tolerance = 1e-8;
+            options.gradient_tolerance = 1e-8;
+            options.parameter_tolerance = 1e-8;
+            options.minimizer_progress_to_stdout = false;
+            ceres::Solver::Summary summary;
+            ceres::Solve(options, &problem, &summary);
+            return std::make_pair(summary.final_cost, std::move(mu_local));
+        };
+
+        auto los_solution = runSolve(std::vector<double>(n, 0.0));
+        auto bias_solution = runSolve(res0);
+        std::vector<double> mu = (bias_solution.first < los_solution.first)
+                                     ? std::move(bias_solution.second)
+                                     : std::move(los_solution.second);
+
+        // ---- classification: keep / bias-correct / drop ---------------------
+        const double drop_m = std::max(2.5, 5.0 * meas_range_std);
+        const double correct_m = std::max(0.15, 0.5 * meas_range_std);
+        const double bias_extra_std = 0.25;
+
+        int added = 0, corrected = 0, dropped = 0;
+        for (size_t i = 0; i < cands.size(); ++i)
+        {
+            if (mu[i] >= drop_m)
+            {
+                dropped++;
+                continue;
+            }
+            if (mu[i] >= correct_m)
+            {
+                cands[i].range_meas -= mu[i];
+                cands[i].sigma = sqrt(cands[i].sigma * cands[i].sigma +
+                                      bias_extra_std * bias_extra_std);
+                corrected++;
+            }
+
+            UwbFactorObs obs;
+            obs.node = node_index;
+            obs.anchor = cands[i].id;
+            obs.anchor_ecef = cands[i].anchor;
+            obs.range = cands[i].range_meas;
+            obs.sigma = cands[i].sigma;
+            obs.dt = cands[i].dt;
+            obs.samples_used = 1;
+            uwb_factor_obs_.push_back(obs);
+            added++;
+        }
+
+        for (const auto& id : seen_anchors)
+            uwbdata->eraseBefore(id, t_consume);
+
+        std::cout << "[UWB-SDP] keyframe t=" << std::fixed << std::setprecision(3)
+                  << t_kf << " node=" << node_index
+                  << " anchors=" << cands.size()
+                  << " added=" << added
+                  << " corrected=" << corrected
+                  << " nlos_dropped=" << dropped
+                  << std::endl;
+        return added;
+    }
+
+    bool uwbprocesser::_anchor_alignment(Triple& _dt) {
+        
+        int node = 0;
+
+        while (node < _fgo_info->rover_count) {
+            double _time = _fgo_info->_Time[node];
+            base_time target_t = base_time(TimeStamp.gwk(), _time);
+
+            if (uwb_proc::ProcessOneEpoch(target_t) < 0) {
+                node++;
+                continue;
+            }
+
+            _dt = _get_pos() - _fgo_info->_Ps[node];
+            return true;
+        }
+
+        return false;
+    }
+
+    bool uwbprocesser::sampleAbsPosition(const base_time& t, Triple& pos,
+                                         double& sigma, double& epoch)
+    {
+        // ProcessOneEpoch() loads the raw samples of [t, t + ts) and runs the
+        // standalone UWB position filter.  It never touches _sins, so the INS
+        // mechanization is unaffected while the alignment track is built.
+        base_time target = t;
+        if (uwb_proc::ProcessOneEpoch(target) < 0)
+            return false;
+
+        pos = _get_pos();
+
+        const Triple s = _get_pos_std();
+        sigma = std::sqrt(std::max(1e-6,
+            (s(0) * s(0) + s(1) * s(1) + s(2) * s(2)) / 3.0));
+
+        epoch = target.sow() + target.dsec();
+        return true;
+    }
+
+    int uwbprocesser::ProcessOneEpoch()
+    {
+        _set_frame_pose();
+        int added = alignKeyframeUwb(dTime(), _node_index_copy().back());
+        if (added == 0)
+            _delete_frame_pose();
+        return added;
+    }
+
+    void uwbprocesser::_addResidualBlocks(ceres::Problem& problem)
+    {
+        if (uwb_factor_obs_.empty())
+            return;
+
+        std::cout << "UWB OBSERVATION NODES: ";
+        for(auto i : _node_index_copy())
+            std::cout << i << " ";
+        std::cout << std::endl;
+        std::cout << "UWB NODE MEASUREMENT SIZE DETIALS:\n";
+        for (auto iter : uwb_factor_obs_) {
+			std::cout << iter.node << " " << iter.anchor << " " << iter.range << iter.sigma;
+        }
+        std::cout << std::endl;
+
+        ceres::LossFunction* loss_function = new ceres::CauchyLoss(1.0);
+        for (const auto& obs : uwb_factor_obs_)
+        {
+            if (obs.node < 0 || obs.node >= _fgo_info->rover_count)
+                continue;
+
+            Triple _vel = Eigen::Vector3d(_fgo_info->_para_speed_bias[obs.node][0],
+                _fgo_info->_para_speed_bias[obs.node][1],
+                _fgo_info->_para_speed_bias[obs.node][2]);
+
+            UwbRangeFactor* factor = new UwbRangeFactor(
+                obs.anchor_ecef, _vel, obs.range, lever, obs.dt, 1.0 / obs.sigma);
+            problem.AddResidualBlock(factor, loss_function,
+                _fgo_info->_para_pose[obs.node]);
+        }
+
+        //double cost_save = _fgo_info->cost;
+        //std::vector<double> residuals;
+
+        //problem.Evaluate(
+        //    ceres::Problem::EvaluateOptions(),
+        //    &_fgo_info->cost,
+        //    &residuals,
+        //    nullptr,
+        //    nullptr);
+
+        //std::cout
+        //    << std::fixed
+        //    << std::setprecision(10)
+        //    << "uwb range cost: "
+        //    << _fgo_info->cost - cost_save
+        //    << std::endl;
+    }
+
+    void uwbprocesser::_addMarginInfo()
+    {
+        if (!_fgo_info->time_to_margin())
+            return;
+
+        for (const auto& obs : uwb_factor_obs_)
+        {
+            if (obs.node != 0)
+                continue;
+
+
+            Triple _vel = Eigen::Vector3d(_fgo_info->_para_speed_bias[obs.node][0],
+                _fgo_info->_para_speed_bias[obs.node][1],
+                _fgo_info->_para_speed_bias[obs.node][2]);
+
+            UwbRangeFactor* factor = new UwbRangeFactor(
+                obs.anchor_ecef, _vel, obs.range, lever, obs.dt, 1.0 / obs.sigma);
+            ResidualBlockInfo* residual_block_info = new ResidualBlockInfo(
+                factor,
+                new ceres::CauchyLoss(1.0),
+                std::vector<double*>{_fgo_info->_para_pose[0]},
+                std::vector<int>{0});
+            _fgo_info->marginalization_info->addResidualBlockInfo(residual_block_info);
+        }
+    }
+
+    void uwbprocesser::slide_window()
+    {
+        if (uwb_factor_obs_.empty())
+            return;
+
+        for (auto& obs : uwb_factor_obs_)
+            obs.node--;
+
+            uwb_factor_obs_.erase(
+                std::remove_if(uwb_factor_obs_.begin(), uwb_factor_obs_.end(),
+                               [](const UwbFactorObs& obs) { return obs.node < 0; }),
+                uwb_factor_obs_.end());
+    }
+
+    int uwbprocesser::uwbPosteriorScreening()
+    {
+        if (uwb_factor_obs_.empty())
+            return 0;
+
+        // residual = (predicted_range - measured_range) / sigma
+        const double kHardNorm = 8.0;   // >= -> drop the factor
+
+        std::vector<size_t> drop;
+        int changed = 0;
+        for (size_t i = 0; i < uwb_factor_obs_.size(); ++i)
+        {
+            auto& obs = uwb_factor_obs_[i];
+            if (obs.node < 0 || obs.node >= _fgo_info->rover_count)
+                continue;
+
+            const Eigen::Vector3d Pk = Eigen::Vector3d(_fgo_info->_para_pose[i][0], _fgo_info->_para_pose[i][1], _fgo_info->_para_pose[i][2]);
+            const Eigen::Vector3d Vk = Eigen::Vector3d(_fgo_info->_para_speed_bias[i][0], _fgo_info->_para_speed_bias[i][1], _fgo_info->_para_speed_bias[i][2]);
+            const Eigen::Matrix3d Rk = Eigen::Quaterniond(_fgo_info->_para_pose[i][6], _fgo_info->_para_pose[i][3], _fgo_info->_para_pose[i][4], _fgo_info->_para_pose[i][5]).normalized().toRotationMatrix();
+            const Eigen::Vector3d tag = Pk + Vk * obs.dt + Rk * lever;
+            const double pred = (tag - obs.anchor_ecef).norm();
+            const double norm_res = fabs(pred - obs.range) / obs.sigma;
+
+            if (norm_res >= 3.0 * obs.sigma)
+            {
+                drop.push_back(i);
+                changed++;
+            }
+            else if (norm_res >= 1.5 * obs.sigma /* && !obs.sigma_inflated */ )
+            {
+                obs.sigma *= std::sqrt(barrior);
+                //obs.sigma_inflated = true;
+                changed++;
+            }
+        }
+
+        for (auto it = drop.rbegin(); it != drop.rend(); ++it)
+            uwb_factor_obs_.erase(uwb_factor_obs_.begin() + *it);
+
+        if (changed > 0)
+        {
+            const int dropped = static_cast<int>(drop.size());
+            std::cout << "[UWB-POST] posterior screening: changed=" << changed
+                      << " dropped=" << dropped
+                      << " sigma_inflated=" << (changed - dropped)
+                      << std::endl;
+        }
+        return changed;
     }
 }
 

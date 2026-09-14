@@ -24,6 +24,11 @@ endforeach()
 
 add_library(LibLIDAR STATIC ${LIDAR_ALL_SRC})
 
+# NOTE: the source list above is populated with file(GLOB_RECURSE), which CMake
+# only re-evaluates when this file changes.  Touch this comment whenever a new
+# .cpp is added under source/ so that it is picked up without a full reconfigure.
+# (touched 2026-09-12: hwa_lidar_globalmap.cpp)
+
 target_sources(LibLIDAR
     PRIVATE
     ${LIDAR_ALL_HEADER} 

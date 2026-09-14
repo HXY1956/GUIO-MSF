@@ -43,6 +43,10 @@ namespace hwa_fgo {
         void load_imuobs();
         void initializeDepth();
         void resetDepth();
+
+        bool loop_closure(int cam_group_id) {
+            return dynamic_cast<set_vis*>(_gset.get())->loop_closure(cam_group_id);
+        }
         // Build raw keyframe data (image path + tracked feature 2D/3D) from the
         // latest optimized window state. BRIEF extraction runs in the worker.
         hwa_pg::RawKeyFrame buildRawKeyFrame();
@@ -74,6 +78,29 @@ namespace hwa_fgo {
         {
             if (!posegraph_) return false;
             return posegraph_->getDrift(yaw_deg, t);
+        }
+        // Pose-graph keyframe pose pairs (raw VIO + corrected) so that external
+        // consumers - the lidar global map - can follow the 4DoF correction.
+        bool getPoseGraphKeyframePoses(std::vector<hwa_pg::PGKeyframePose>& out) const
+        {
+            if (!posegraph_) return false;
+            return posegraph_->getKeyframePoses(out);
+        }
+        // 4DoF correction of the pose-graph keyframe closest to `time`
+        // (R = dR*R_raw, t = dR*t_raw + dt).  False - and identity - when that
+        // epoch has no pose-graph keyframe of its own yet.
+        bool getPoseGraphCorrectionAt(double time, Eigen::Matrix3d& dR,
+                                      Eigen::Vector3d& dt,
+                                      double time_tol = 0.25) const
+        {
+            if (!posegraph_) return false;
+            return posegraph_->getPoseCorrectionAt(time, dR, dt, time_tol);
+        }
+        // Cheap change detector, bumped whenever the pose graph inserts a
+        // keyframe or re-optimizes, so consumers can poll without copying.
+        size_t poseGraphVersion() const
+        {
+            return posegraph_ ? posegraph_->poseVersion() : 0;
         }
         bool addFeatureObservations() override;
         int ProcessOneEpoch() override;
@@ -110,6 +137,8 @@ namespace hwa_fgo {
             q.z() = _fgo_info->_para_ex_pose[0][5];
             q.w() = _fgo_info->_para_ex_pose[0][6];
             ric[0] = SO3(q);
+
+            imgproc->dt_cam0_imu = _fgo_info->_para_td[0][0];
         };
         void _fgo_vector_to_double() override {
             int feature_index = -1;
@@ -136,10 +165,17 @@ namespace hwa_fgo {
             _fgo_info->_para_ex_pose[0][4] = q.y();
             _fgo_info->_para_ex_pose[0][5] = q.z();
             _fgo_info->_para_ex_pose[0][6] = q.w();
+
+            _fgo_info->_para_td[0][0] = imgproc->dt_cam0_imu;
         };
 
     private:
         void _init_posegraph();
+        // When GNSS or UWB is enabled the VINS initialization must estimate
+        // the horizontal rotation between the VIO frame and the absolute
+        // (ECEF) frame: align the VIO displacement with the absolute
+        // displacement over the same initialization window.
+        void alignVinsYawFromAbsoluteMotion();
         SO3 ric[NUM_OF_CAM];
         Triple tic[NUM_OF_CAM];   // transform form camera to imu
 

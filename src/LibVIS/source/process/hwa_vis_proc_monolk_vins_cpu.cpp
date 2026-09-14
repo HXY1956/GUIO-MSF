@@ -163,12 +163,12 @@ void vis_mono_vins_cpu::setMask()
 void vis_mono_vins_cpu::addnewFeatures()
 {
     setMask();
-    printf("[VINS-frontend] candidates: %d; track: %d; two_ransac: %d; cv_ransac: %d; ransac: %d/%d=%f; after_ransac: %d; mask: %d; max_cnt: %d; min_dist: %d\n",
-        before_tracking, after_tracking, after_twopoint_ransac,
-        after_ransac, after_ransac, after_tracking,
-        static_cast<double>(after_ransac) /
-        (static_cast<double>(before_tracking) + 1e-5), after_ransac, after_setmask, max_cnt, vins_min_dist);
-    cout << "==================================" << endl;
+    //printf("[VINS-frontend] candidates: %d; track: %d; two_ransac: %d; cv_ransac: %d; ransac: %d/%d=%f; after_ransac: %d; mask: %d; max_cnt: %d; min_dist: %d\n",
+    //    before_tracking, after_tracking, after_twopoint_ransac,
+    //    after_ransac, after_ransac, after_tracking,
+    //    static_cast<double>(after_ransac) /
+    //    (static_cast<double>(before_tracking) + 1e-5), after_ransac, after_setmask, max_cnt, vins_min_dist);
+    //cout << "==================================" << endl;
 
     int n_max_cnt = max_cnt - static_cast<int>(cur_pts.size());
     if (n_max_cnt > 0)
@@ -194,29 +194,29 @@ void vis_mono_vins_cpu::addnewFeatures()
         cur_velocities.push_back(Eigen::Vector2d::Zero());
         ++added;
     }
-    printf("[VINS-frontend] add new features: %d -> total %d\n",
-        added, (int)cur_ids.size());
+    //printf("[VINS-frontend] add new features: %d -> total %d\n",
+    //    added, (int)cur_ids.size());
 }
 void vis_mono_vins_cpu::rejectWithF()
 {
     if (cur_pts.size() >= 8)
     {
-        //vector<cv::Point2f> un_cur_pts(cur_pts.size()), un_prev_pts(prev_pts.size());
-        //undistortPoints(
-        //    prev_pts, _cam0_intrinsics, _cam0_distortion_model,
-        //    _cam0_distortion_coeffs, un_prev_pts);
-        //undistortPoints(
-        //    cur_pts, _cam0_intrinsics, _cam0_distortion_model,
-        //    _cam0_distortion_coeffs, un_cur_pts);
+        vector<cv::Point2f> un_cur_pts(cur_pts.size()), un_prev_pts(prev_pts.size());
+        undistortPoints(
+            prev_pts, _cam0_intrinsics, _cam0_distortion_model,
+            _cam0_distortion_coeffs, un_prev_pts);
+        undistortPoints(
+            cur_pts, _cam0_intrinsics, _cam0_distortion_model,
+            _cam0_distortion_coeffs, un_cur_pts);
 
-        //vector<uchar> status;
-        //cv::findFundamentalMat(prev_pts, cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
-        //_reduceVector(prev_pts, status);
-        //_reduceVector(cur_pts, status);
+        vector<uchar> status;
+        cv::findFundamentalMat(prev_pts, cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
+        _reduceVector(prev_pts, status);
+        _reduceVector(cur_pts, status);
 
-        //_reduceVector(prev_ids, status);
-        //_reduceVector(cur_ids, status);
-        //_reduceVector(track_cnt, status);
+        _reduceVector(prev_ids, status);
+        _reduceVector(cur_ids, status);
+        _reduceVector(track_cnt, status);
 
         after_ransac = cur_pts.size();
 
@@ -407,6 +407,8 @@ void vis_mono_vins_cpu::trackFeatures()
     _reduceVector(track_cnt, status);
     after_tracking = cur_pts.size();
 
+    //std::cout << "[VINS-frontend] before_tracking: " << before_tracking
+    //    << "\n[VINS-frontend] after_tracking: " << after_tracking << std::endl;
 
     vector<int> cam0_ransac_inliers(0);
     twoPointRansac(prev_pts, cur_pts,
@@ -428,6 +430,9 @@ void vis_mono_vins_cpu::trackFeatures()
 
     vector<Point2f> curr_cam0_points_undistorted;
     vector<Point2f> prev_cam0_points_undistorted;
+
+    //std::cout << "[VINS-frontend] after_ransac: " << after_twopoint_ransac << std::endl;
+
 
     undistortPoints(
         cur_pts, _cam0_intrinsics, _cam0_distortion_model,

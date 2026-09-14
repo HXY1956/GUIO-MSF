@@ -163,6 +163,9 @@ namespace hwa_uwb
         SO3 _get_pos_var();
         Matrix& _get_Pk();
         double _get_ts();
+        /// Nominal UWB epoch period [s] (falls back to the configured
+        /// interval when <uwb ts> is not set).
+        double sampleInterval() const { return _ts > 1e-5 ? _ts : _intv; }
         base_time _get_uwb_time();
 
         std::vector<std::string> valid_node;

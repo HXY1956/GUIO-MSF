@@ -65,6 +65,7 @@ namespace hwa_set
         bool interpolation();
         double interpolation_noise();
         bool posterior();
+        double align_window();
         double gama();
         double alpha();
         bool pred_constraint();

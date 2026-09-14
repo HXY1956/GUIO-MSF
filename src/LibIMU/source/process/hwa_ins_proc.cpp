@@ -490,7 +490,8 @@ void ins_obj::prt_sins(std::ostringstream& os)
         break;
     }
 
-    os << std::fixed << std::setprecision(4) << std::setw(18) << static_cast<double>(int(t));
+    //os << std::fixed << std::setprecision(4) << std::setw(18) << static_cast<double>(int(t));
+    os << std::fixed << std::setprecision(3) << std::setw(18) << t;
     os << std::fixed << std::setprecision(3) <<
         std::setw(18) << pos_out(0) <<
         std::setw(18) << pos_out(1) <<

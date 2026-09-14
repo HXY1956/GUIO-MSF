@@ -339,6 +339,7 @@
   <usingstereorecify> false </usingstereorecify>
   <loop_closure> true </loop_closure>
   <vocabulary> xml/brief_k10L6.bin </vocabulary> <!-- DBoW2 vocabulary (VINS binary); missing -> train at runtime -->
+  <force_pose_graph> false </force_pose_graph> <!-- true: keep the pose graph even with GNSS/UWB active -->
   <brief_pattern> xml/brief_pattern.yml </brief_pattern> <!-- BRIEF pair pattern, must match the vocabulary -->
 
   <!-- Feature Tracking Settings -->
@@ -432,6 +433,29 @@
   <estimate_extrinsic> false </estimate_extrinsic>
   <initial_extrinsic_rotation_cov> 1,1,1 </initial_extrinsic_rotation_cov>
   <initial_extrinsic_translation_cov> 9e-2,9e-2,1e-10 </initial_extrinsic_translation_cov>
+
+    <!-- FGO lidar factors (Velodyne ring-LOAM / Livox non-repetitive) -->
+  <use_lidar_factor> false </use_lidar_factor>   <!-- enable the lidar measurement factors -->
+  <scan_type> velodyne </scan_type>              <!-- velodyne; livox -->
+  <max_edge> 150 </max_edge>                     <!-- kept corner features per sweep -->
+  <max_plane> 400 </max_plane>                   <!-- kept planar features per sweep -->
+  <feature_knn> 10 </feature_knn>                <!-- Livox k-NN curvature neighbourhood -->
+  <feature_voxel_leaf> 0.2 </feature_voxel_leaf> <!-- Livox spatial uniformisation [m] -->
+  <intensity_is_time> false </intensity_is_time> <!-- intensity column carries the sweep time -->
+  <map_keyframe_size> 20 </map_keyframe_size>    <!-- local feature map keyframes -->
+  <map_search_radius> 0.5 </map_search_radius>   <!-- plane / line fit search radius [m] -->
+  <map_display_period> 10 </map_display_period>  <!-- every N-th map keyframe is shown in the GLFW cloud view; 0 -> off -->
+  <lidar_deskew_max_wait> 0.5 </lidar_deskew_max_wait> <!-- max wait [s] for the pose window; a stalled window (standstill) releases the sweep after this -->
+  <lidar_proc_freq> 2 </lidar_proc_freq>          <!-- only process this many lidar sweeps per second (<=0 -> every sweep) -->
+
+    <!-- FGO lidar: global mapping (keyframe slides out -> merged into the map) -->
+  <global_map_output> map/global_map.pcd </global_map_output>
+  <global_map_store_leaf> 0.15 </global_map_store_leaf> <!-- voxel leaf kept per keyframe [m] -->
+  <global_map_leaf> 0.10 </global_map_leaf>             <!-- voxel leaf of the written cloud [m] -->
+  <global_map_color> normal </global_map_color>          <!-- height; intensity; normal; sequence -->
+  <global_map_ground_cell> 20 </global_map_ground_cell>  <!-- ground cell of the height colour [m]; <=0 -> one global cell -->
+  <global_map_max_range> 80 </global_map_max_range>      <!-- range gate of the mapped points [m] -->
+  <global_map_max_points> 0 </global_map_max_points>     <!-- 0 -> library default (~4e7) -->
 
     <!-- Filter Settings -->
   <filter> ekf </filter>  <!-- ekf; ukf; ckf; pf; vbakf; gstm; gstm_1; gstm_2 -->
@@ -538,7 +562,9 @@
 
 <integration Type="DEFAULT" Sensors="GNSS;UWB;VISION;LIDAR;INS;DEFAULT" FuseType ="Normal" Format="Normal/InEKF" inflation = "1" static = "false">
 	
-	<Alignment Type="POS"  Format="OFF/STATIC/POS/VEL/MULTI_ANT/VINS/NONE">
+	<!-- InitStrategy: VIO_FIRST (GVINS-style, visual first then GNSS/UWB align) |
+	     INS_FIRST (IC-GVINS-style, GNSS/UWB+INS first then visual) | omit = legacy -->
+	<Alignment Type="POS" InitStrategy="INS_FIRST" Format="OFF/STATIC/POS/VEL/MULTI_ANT/VINS/NONE">
 		<PositionVector Value="3" Description="m" />
 		<VelocityVector Value="1" Description="m/s" />
 		<CoarseAlignTime Value="100" Description="s" />

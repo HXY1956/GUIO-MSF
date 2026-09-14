@@ -20,7 +20,7 @@ namespace hwa_fgo {
 
             //problem.Evaluate(
             //    ceres::Problem::EvaluateOptions(),
-            //    &_fgo_info->cost,
+            //    &cost,
             //    &residuals,
             //    nullptr,
             //    nullptr);
@@ -29,7 +29,7 @@ namespace hwa_fgo {
             //    << std::fixed 
             //    << std::setprecision(6)
             //    << "marginalization cost: "
-            //    << _fgo_info->cost
+            //    << cost
             //    << std::endl;
         }
     }
@@ -68,7 +68,7 @@ namespace hwa_fgo {
 
         if (_fgo_info->_last_marginalization_info) {
             delete _fgo_info->_last_marginalization_info;
-			_fgo_info->_last_marginalization_info = nullptr;
+            _fgo_info->_last_marginalization_info = nullptr;
         }
             
         _fgo_info->_last_marginalization_info = _fgo_info->marginalization_info;

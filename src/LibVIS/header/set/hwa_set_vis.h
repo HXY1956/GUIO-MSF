@@ -123,6 +123,18 @@ namespace hwa_set
         bool estimate_t(int cam_group_id = 0);
         bool loop_closure(int cam_group_id = 0);
         std::string vocabulary(int cam_group_id = 0);
+
+        /**
+         * @brief Keep the pose graph enabled even when GNSS/UWB absolute
+         * constraints are active.
+         *
+         * Default false: with absolute measurements the loop closure / pose
+         * graph is normally disabled because both try to constrain the same
+         * global pose.  Enabling it makes the loop closure correction and the
+         * absolute factors share the trajectory, which is only advisable when
+         * the absolute measurements are sparse or unreliable.
+         */
+        bool force_pose_graph(int cam_group_id = 0);
         std::string brief_pattern(int cam_group_id = 0);
         hwa_vis::CLONE_TYPE clone_type(int cam_group_id = 0);
         hwa_vis::CLONE_TYPE str2ct(const std::string& s);
@@ -167,6 +179,8 @@ namespace hwa_set
         int classnumber(const char* _class_name);
         float conf(const char* _class_name);
         float nms(const char* _class_name);
+
+
 
     protected:
     };

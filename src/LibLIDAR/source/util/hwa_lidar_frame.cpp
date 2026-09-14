@@ -1,6 +1,7 @@
 #include "hwa_lidar_frame.h"
 #include <iostream>
 #include <cmath>
+#include <cstring>
 
 using namespace std;
 
@@ -98,25 +99,96 @@ namespace hwa_lidar
     //read lidar file (format:bin)
     CloudPtr lidar_frame::readKittiBinData(const std::string &in_file)
     {
-        //load point cloud
+        return readKittiBinData(in_file, nullptr, nullptr);
+    }
+
+    //read lidar file (format:bin), optionally with a per-point time column
+    //
+    // Fixed 22 byte record, little endian, no padding:
+    //     offset  size  type      field
+    //        0     4    float32   x            [m]
+    //        4     4    float32   y            [m]
+    //        8     4    float32   z            [m]
+    //       12     4    float32   intensity
+    //       16     2    uint16    ring         (read, unused downstream)
+    //       18     4    float32   time         [s, offset from the scan stamp]
+    // The record size comes from this table - never from sizeof(struct), which
+    // the compiler would pad.
+    CloudPtr lidar_frame::readKittiBinData(const std::string &in_file,
+                                           std::vector<double>* t_sec,
+                                           LIDAR_POINT_TIME_KIND* kind)
+    {
+        if (t_sec) t_sec->clear();
+        if (kind) *kind = LPT_UNKNOWN;
+
         std::ifstream input(in_file.c_str(), std::ios::in | std::ios::binary);
         if (!input.good()) {
             std::cout << "Could not read file: " << in_file << std::endl;
             exit(EXIT_FAILURE);
         }
+
+        const std::streamoff kRecord = 22;       // bytes per point
+        const std::streamoff kTimeOffset = 18;   // 'time' field offset
+
+        input.seekg(0, std::ios::end);
+        const std::streamoff bytes = input.tellg();
         input.seekg(0, std::ios::beg);
 
+        const std::streamoff nPoints = (bytes > 0) ? (bytes / kRecord) : 0;
         CloudPtr pointCloudPtrTmp = std::make_shared<CloudType>();
-        for (int i = 0; input.good() && !input.eof(); i++)
+        pointCloudPtrTmp->points.reserve((size_t)nPoints);
+        if (t_sec) t_sec->reserve((size_t)nPoints);
+
+        bool dense = true;
+        char rec[22];
+        for (std::streamoff i = 0; i < nPoints; i++)
         {
+            input.read(rec, kRecord);
+            if (input.gcount() != kRecord)
+                break;
+
             pcl::PointXYZI mPoint;
-            input.read((char *)&mPoint.x, sizeof(float));
-            input.read((char *)&mPoint.y, sizeof(float));
-            input.read((char *)&mPoint.z, sizeof(float));
-            input.read((char *)&mPoint.intensity, sizeof(float));
+            std::memcpy(&mPoint.x,         rec + 0,           4);
+            std::memcpy(&mPoint.y,         rec + 4,           4);
+            std::memcpy(&mPoint.z,         rec + 8,           4);
+            std::memcpy(&mPoint.intensity, rec + 12,          4);
+            uint16_t ring = 0;
+            std::memcpy(&ring,             rec + 16,          2);   // unused
+            (void)ring;
+            float t_rel = 0.0f;
+            std::memcpy(&t_rel,            rec + kTimeOffset, 4);   // seconds
+
+            if (!std::isfinite(mPoint.x) || !std::isfinite(mPoint.y) ||
+                !std::isfinite(mPoint.z))
+                dense = false;
+
             pointCloudPtrTmp->points.push_back(mPoint);
+            if (t_sec) t_sec->push_back((double)t_rel);
         }
         input.close();
+
+        pointCloudPtrTmp->width = (uint32_t)pointCloudPtrTmp->size();
+        pointCloudPtrTmp->height = 1;
+        pointCloudPtrTmp->is_dense = dense;
+
+        // 'time' is an offset from the scan timestamp held by the data list
+        // (file name): point_absolute = scan_timestamp + time.
+        if (kind) *kind = LPT_RELATIVE;
+
+        static bool once = false;
+        if (!once)
+        {
+            once = true;
+            double tmin = 0.0, tmax = 0.0;
+            if (t_sec && !t_sec->empty())
+            {
+                tmin = tmax = t_sec->front();
+                for (double v : *t_sec) { tmin = std::min(tmin, v); tmax = std::max(tmax, v); }
+            }
+            std::cout << "[LIDAR] bin layout: 22 B/point (x,y,z,intensity,ring,time), time @18 relative [s]"
+                      << "  n=" << pointCloudPtrTmp->size()
+                      << " t=[" << tmin << ", " << tmax << "]" << std::endl;
+        }
 
         return pointCloudPtrTmp;
     }
@@ -158,11 +230,50 @@ namespace hwa_lidar
         cout << "start process lidar" << endl;
 
         CloudPtr lidarPoints = std::make_shared<CloudType>();
+        std::vector<double> sweep_t;
+        LIDAR_POINT_TIME_KIND sweep_kind = LPT_UNKNOWN;
         if (cur_lidar_path.lidar_path.find("pcd") != string::npos)
             lidarPoints = readPCDData(cur_lidar_path.lidar_path);///< get pointCloud from pcd
         else
-            lidarPoints = readKittiBinData(cur_lidar_path.lidar_path);///< get pointCloud from bin
-        
+            lidarPoints = readKittiBinData(cur_lidar_path.lidar_path, &sweep_t, &sweep_kind);///< get pointCloud from bin
+
+        // ---- sweep motion compensation --------------------------------
+        // The point time of the dataset is an offset from the scan stamp
+        // (file name / data list), so point time = t + t_rel[i].  All points
+        // are re-expressed in the lidar frame of the scan stamp, which is the
+        // frame the MSF lidar state refers to.
+        if (_use_deskew && _pose_lookup && !sweep_t.empty() &&
+            sweep_t.size() == lidarPoints->points.size())
+        {
+            std::vector<double> t_rel(sweep_t.size());
+            if (sweep_kind == LPT_ABSOLUTE)
+            {
+                const double sow_beg = unix_to_gps_sow(sweep_t.front());
+                for (size_t i = 0; i < sweep_t.size(); i++)
+                    t_rel[i] = gps_sow_diff(unix_to_gps_sow(sweep_t[i]), sow_beg);
+            }
+            else
+            {
+                for (size_t i = 0; i < sweep_t.size(); i++)
+                    t_rel[i] = sweep_t[i];
+            }
+
+            CloudPtr compensated;
+            if (lidar_deskew_cloud_world(lidarPoints, t_rel, t, t, _pose_lookup, compensated))
+            {
+                double tmin = t_rel.front(), tmax = t_rel.front();
+                for (double v : t_rel) { if (v < tmin) tmin = v; if (v > tmax) tmax = v; }
+                static bool once = false;
+                if (!once)
+                {
+                    once = true;
+                    std::cout << "[LIDAR] MSF sweep deskew: " << compensated->size()
+                              << " points, t_rel=[" << tmin << ", " << tmax << "] s" << std::endl;
+                }
+                lidarPoints = compensated;
+            }
+        }
+
         ExtractFeatures(lidarPoints);
 
         if (use_pp)

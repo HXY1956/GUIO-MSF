@@ -96,6 +96,30 @@ public:
     bool getPoseGraphSnapshot(std::vector<Eigen::Vector3d>& positions,
                               std::vector<std::pair<int, int>>& loop_pairs) const;
 
+    // Thread-safe export of the keyframe pose pairs (optimized vs raw VIO).
+    // External consumers such as the lidar global map use this to follow the
+    // 4DoF correction that optimizeGraph applies on every loop closure.
+    bool getKeyframePoses(std::vector<PGKeyframePose>& out) const;
+
+    // 4DoF correction of the pose-graph keyframe closest to `time`:
+    //     dR = rot * vio_rot^T ,  dt = pos - dR * vio_pos        (ECEF)
+    // i.e.  R_corrected = dR * R_raw ,  t_corrected = dR * t_raw + dt
+    // which is the same model the lidar global map applies.  A consumer that
+    // stores raw poses uses this to place a *new* entry directly in the
+    // corrected frame instead of re-matching its whole map every time the pose
+    // graph inserts a keyframe.  Returns false when no keyframe lies within
+    // `time_tol`, i.e. the epoch has no correction of its own yet.
+    bool getPoseCorrectionAt(double time, Eigen::Matrix3d& dR, Eigen::Vector3d& dt,
+                             double time_tol = 0.25) const;
+
+    // Monotonic counter bumped when the optimized keyframe poses actually
+    // change, i.e. when optimizeGraph() re-solves after a loop closure.  It is
+    // deliberately NOT bumped on keyframe insertion: a newly stored map entry
+    // picks up the correction of its own epoch through getPoseCorrectionAt(),
+    // so consumers only have to re-match their map when the correction of the
+    // epochs they already stored can have changed.
+    size_t poseVersion() const { std::lock_guard<std::mutex> lk(m_queue_); return pose_version_; }
+
     // Program-end final dump: stops/drains the background worker (idempotent)
     // and returns the FINAL optimized pose-graph trajectory as (keyframe time,
     // optimized ECEF position) pairs, in keyframe order.
@@ -115,6 +139,7 @@ private:
     bool stop_ = false;
     bool worker_stopped_ = false;
     bool vocab_attempted_ = false;
+    size_t pose_version_ = 0;      ///< bumped when optimizeGraph() moves the poses
     int skip_first_done_ = 0;
     bool last_pg_pose_valid_ = false;
     Eigen::Vector3d last_pg_pos_ = Eigen::Vector3d::Zero();

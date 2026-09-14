@@ -34,7 +34,7 @@ PointCloud vis_mono_lk_cpu::ProcessBatch()
     row = cur_img.rows;
     col = cur_img.cols;
 
-    if (0)
+    if (equalize)
     {
         cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(3.0, cv::Size(8, 8));
         clahe->apply(cur_img, cur_img);
@@ -232,22 +232,22 @@ void vis_mono_lk_cpu::rejectWithF()
 {
     if (cur_pts.size() >= 8)
     {
-        //vector<cv::Point2f> un_cur_pts(cur_pts.size()), un_prev_pts(prev_pts.size());
-        //undistortPoints(
-        //    prev_pts, _cam0_intrinsics, _cam0_distortion_model,
-        //    _cam0_distortion_coeffs, un_prev_pts);
-        //undistortPoints(
-        //    cur_pts, _cam0_intrinsics, _cam0_distortion_model,
-        //    _cam0_distortion_coeffs, un_cur_pts);
+        vector<cv::Point2f> un_cur_pts(cur_pts.size()), un_prev_pts(prev_pts.size());
+        undistortPoints(
+            prev_pts, _cam0_intrinsics, _cam0_distortion_model,
+            _cam0_distortion_coeffs, un_prev_pts);
+        undistortPoints(
+            cur_pts, _cam0_intrinsics, _cam0_distortion_model,
+            _cam0_distortion_coeffs, un_cur_pts);
 
-        //vector<uchar> status;
-        //cv::findFundamentalMat(prev_pts, cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
-        //_reduceVector(prev_pts, status);
-        //_reduceVector(cur_pts, status);
+        vector<uchar> status;
+        cv::findFundamentalMat(prev_pts, cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
+        _reduceVector(prev_pts, status);
+        _reduceVector(cur_pts, status);
 
-        //_reduceVector(prev_ids, status);
-        //_reduceVector(cur_ids, status);
-        //_reduceVector(track_cnt, status);
+        _reduceVector(prev_ids, status);
+        _reduceVector(cur_ids, status);
+        _reduceVector(track_cnt, status);
 
         after_ransac = cur_pts.size();
 

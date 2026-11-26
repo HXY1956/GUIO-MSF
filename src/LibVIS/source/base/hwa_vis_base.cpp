@@ -58,10 +58,23 @@ hwa_vis::vis_base::vis_base(hwa_set::set_base* _set, int cam_group_id) :cam_stat
             else
                 imgproc = std::make_unique<vis_stereo_vins_cpu>(_set, cam_group_id);
         }
+#ifdef VIS_WITH_CUDA
         else if (!stereo)
             imgproc = std::make_unique<vis_mono_lk_gpu>(_set, cam_group_id);
         else
             imgproc = std::make_unique<vis_stereo_lk_gpu>(_set, cam_group_id);
+#else
+        else
+        {
+            // Built without the CUDA front-end (VIS_WITH_CUDA unset): the LK
+            // tracker runs on the CPU, same fallback as the vins selector above.
+            printf("[VIS] built without CUDA -> CPU front-end\n");
+            if (!stereo)
+                imgproc = std::make_unique<vis_mono_lk_cpu>(_set, cam_group_id);
+            else
+                imgproc = std::make_unique<vis_stereo_lk_cpu>(_set, cam_group_id);
+        }
+#endif
         break;
     }
     clone = dynamic_cast<set_vis*>(_set)->clone_type();
@@ -164,7 +177,6 @@ bool hwa_vis::vis_base::keyframeCheck()
     double parallax = 0;
     double parallax_sum = 0;
     int parallax_num = 0;
-    int last_track_num = 0;
     for (auto pts : _pointcloud.features)
     {
         int feature_id = pts.id;
@@ -187,16 +199,8 @@ bool hwa_vis::vis_base::keyframeCheck()
         static_cast<double>(tracked_feature_num) /
         static_cast<double>(curr_feature_num);
 
-    if (parallax_num == 0)
-    {
-        nonFrame_num = 0;
-        isKeyFrame = true;
-        KeyFrameBuffer.push_back(cur_cam_id);
-        return true;
-    }
-
     double ans = parallax_sum / parallax_num;
-    if (ans >= MIN_PARALLAX)
+    if (ans >= MIN_PARALLAX || tracked_feature_num < 20)
     {
         //std::cout << "Cam-" << cam_state_id << ": KeyFrame " << ": parallax: " << ans << " Feature Num: " << tracked_feature_num << std::endl;
         nonFrame_num = 0;
@@ -212,6 +216,95 @@ bool hwa_vis::vis_base::keyframeCheck()
         return false;
     }
     return true;
+}
+
+bool hwa_vis::vis_base::keyframeCheckVins(int frame_count, double current_stamp)
+{
+    const int current_feature_num = static_cast<int>(_pointcloud.features.size());
+    last_vins_tracked_num = 0;
+
+    for (const auto& point : _pointcloud.features)
+    {
+        if (map_server.find(point.id) != map_server.end())
+            ++last_vins_tracked_num;
+    }
+
+    tracking_rate = current_feature_num > 0
+        ? static_cast<double>(last_vins_tracked_num) /
+          static_cast<double>(current_feature_num)
+        : 0.0;
+
+    auto finish = [&](bool is_keyframe)
+    {
+        isKeyFrame = is_keyframe;
+
+        const double threshold_norm =
+            _MinParallex / cam0_intrinsics(0);
+
+        std::cout << std::fixed << std::setprecision(6)
+                  << "[KFVINS] t=" << current_stamp
+                  << " frame_count=" << frame_count
+                  << " n_img=" << current_feature_num
+                  << " n_tracked=" << last_vins_tracked_num
+                  << " parallax_num=" << last_vins_parallax_num
+                  << " parallax_norm=" << std::setprecision(9)
+                  << last_vins_parallax_norm
+                  << " threshold_norm=" << threshold_norm
+                  << " parallax_px460=" << std::setprecision(4)
+                  << last_vins_parallax_px460
+                  << " threshold_px_fx=" << _MinParallex
+                  << " marg=" << (is_keyframe
+                         ? "MARGIN_OLD" : "MARGIN_SECOND_NEW")
+                  << std::endl;
+        return is_keyframe;
+    };
+
+    last_vins_parallax_norm = 0.0;
+    last_vins_parallax_px460 = 0.0;
+    last_vins_parallax_num = 0;
+
+    if (frame_count < 3 || last_vins_tracked_num < 20)
+        return finish(true);
+
+    double parallax_sum = 0.0;
+    int parallax_num = 0;
+
+    for (auto& item : map_server)
+    {
+        auto& feature = item.second;
+        if (feature.observations.size() < 2)
+            continue;
+
+        if (!(feature.start_frame <= frame_count - 2 && feature.endFrame() >= frame_count - 1))
+            continue;
+
+        auto pre_iter = feature.observations.begin();
+        std::advance(pre_iter, frame_count - 1 - feature.start_frame);
+        auto third_iter = feature.observations.begin();
+        std::advance(third_iter, frame_count - 2 - feature.start_frame);
+
+        // frame_i is the older retained slot, frame_j the newer one.
+        const Eigen::Vector2d p_i = third_iter->second.position.head<2>();
+        const Eigen::Vector2d p_j = pre_iter->second.position.head<2>();
+
+        parallax_sum += std::sqrt((p_i - p_j).squaredNorm());
+        ++parallax_num;
+    }
+
+    last_vins_parallax_num = parallax_num;
+    if (parallax_num == 0)
+        return finish(true);
+
+    last_vins_parallax_norm =
+        parallax_sum / static_cast<double>(parallax_num);
+    last_vins_parallax_px460 =
+        last_vins_parallax_norm * cam0_intrinsics(0);
+
+    // VINS-Mono normalizes keyframe_parallax by its fixed FOCAL_LENGTH.
+    const double min_parallax =
+        _MinParallex / cam0_intrinsics(0);
+
+    return finish(last_vins_parallax_norm >= min_parallax);
 }
 
 void hwa_vis::vis_base::measurementJacobianEX(
@@ -1015,7 +1108,7 @@ bool hwa_vis::GlobalSFM::solveFrameByPnP(SO3& R_initial, Triple& P_initial, int 
         Eigen::Vector2d point2d;
         for (int k = 0; k < (int)sfm_f[j].observation.size(); k++)
         {
-            if (sfm_f[j].observation[k].first == i)    // �Ѿ��ɹ��ָ���άλ�õĵ�
+            if (sfm_f[j].observation[k].first == i)
             {
                 Eigen::Vector2d img_pts = sfm_f[j].observation[k].second;
                 cv::Point2f pts_2(img_pts(0), img_pts(1));
@@ -1091,6 +1184,9 @@ void hwa_vis::GlobalSFM::triangulateTwoFrames(int frame0, Eigen::Matrix<double, 
         }
     }
 }
+
+#pragma optimize("", off)
+
 // 	 q w_R_cam t w_R_cam
 //  c_rotation cam_R_w 
 //  c_translation cam_R_w
@@ -1242,11 +1338,15 @@ bool hwa_vis::GlobalSFM::construct(int frame_num, std::vector<Eigen::Quaterniond
 
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::DENSE_SCHUR;
-    options.max_solver_time_in_seconds = 0.2;
+    options.max_num_iterations = 20;
+    options.max_solver_time_in_seconds = 2.0;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
 
     if (summary.termination_type != ceres::CONVERGENCE && summary.final_cost >= 5e-03) {
+        std::cout << "[SFM] vision-only BA rejected: final_cost=" << summary.final_cost
+                  << " iters=" << summary.iterations.size()
+                  << " termination=" << summary.termination_type << std::endl;
         delete[] c_Rotation;
         delete[] c_Translation;
         delete[] c_Quat;
@@ -1287,6 +1387,8 @@ bool hwa_vis::GlobalSFM::construct(int frame_num, std::vector<Eigen::Quaterniond
     return true;
 }
 
+#pragma optimize("", on)
+
 //Vins
 bool hwa_vis::vis_base::relativePose(SO3& relative_R, Triple& relative_T, int& l)
 {
@@ -1309,10 +1411,6 @@ bool hwa_vis::vis_base::relativePose(SO3& relative_R, Triple& relative_T, int& l
 
             average_parallax = 1.0 * sum_parallax / int(corres.size());
 
-            if (average_parallax * 460 < 30) {
-                std::cout << "Not Enough parallax" << std::endl;
-                return false;
-            }
             if (average_parallax * 460 > 30 && solveRelativeRT(corres, relative_R, relative_T))
             {
                 l = i;  
@@ -1509,30 +1607,32 @@ hwa_vis::CamStateServer hwa_vis::imuStateServer2CamStateServer(const hwa_vis::Ca
 bool hwa_vis::vis_base::initialStructure()
 {
     {
-        hwa_vis::CamStateServer::iterator frame_it;
+        hwa_vis::InitializationFrameMap::iterator frame_it;
         Triple sum_g = Triple::Zero();
 
-        for (frame_it = cam_states.begin(), frame_it++; frame_it != cam_states.end(); frame_it++)
+        for (frame_it = all_image_frame.begin(), frame_it++; frame_it != all_image_frame.end(); frame_it++)
         {
             double dt = frame_it->second.pre_integration->sum_dt;
             Triple tmp_g = frame_it->second.pre_integration->delta_v / dt;
             sum_g += tmp_g;
         }
 
-        Triple aver_g = sum_g * 1.0 / ((int)cam_states.size() - 1);
+        Triple aver_g = sum_g * 1.0 / ((int)all_image_frame.size() - 1);
         double var = 0;
 
-        for (frame_it = cam_states.begin(), frame_it++; frame_it != cam_states.end(); frame_it++)
+        for (frame_it = all_image_frame.begin(), frame_it++; frame_it != all_image_frame.end(); frame_it++)
         {
             double dt = frame_it->second.pre_integration->sum_dt;
             Triple tmp_g = frame_it->second.pre_integration->delta_v / dt;
             var += (tmp_g - aver_g).transpose() * (tmp_g - aver_g);
         }
 
-        var = sqrt(var / ((int)cam_states.size() - 1));
+        var = sqrt(var / ((int)all_image_frame.size() - 1));
         if (var < 0.25)
         {
-             return false;
+            std::cout << "IMU excitation not enouth!";
+            fail_flag = FailFlag::VAR_FAIL;
+            return false;
         }
     }
 
@@ -1565,35 +1665,203 @@ bool hwa_vis::vis_base::initialStructure()
     if (!relativePose(relative_R, relative_T, l))
     {
         std::cout << "Not enough features or parallax; Move device around" << std::endl;
+        fail_flag = FailFlag::RP_FAIL;
         return false;
     }
+
+	std::cout << "Used l: " << l << std::endl;
 
     refer_id = l;
     hwa_vis::GlobalSFM sfm;
     if (!sfm.construct(frame_count, Q, T, l, relative_R, relative_T, sfm_f, sfm_tracked_points))
     {
         std::cout << "global SFM failed!" << std::endl;
+        fail_flag = FailFlag::SFM_FAIL;
         return false;
     }
 
-    hwa_vis::CamStateServer::iterator frame_it;
-    std::map<int, Triple>::iterator it;
-    frame_it = cam_states.begin();
     hwa_vis::CamStateServer::iterator frame_l = cam_states.begin();
     std::advance(frame_l, l);
-    auto frame_b = cam_states.begin();
+    const Eigen::Quaterniond frame_l_orientation = frame_l->second.orientation;
+    const Triple frame_l_position = frame_l->second.position;
+    const Triple frame_l_translation = T[l];
 
-    for (int i = 0; frame_it != cam_states.end(); frame_it++, i++)
+    std::vector<double> key_times;
+    key_times.reserve(frame_count);
+    for (const auto& state : cam_states)
+        key_times.push_back(state.second.time);
+
+    const cv::Mat K =
+        (cv::Mat_<double>(3, 3) << 1, 0, 0, 0, 1, 0, 0, 0, 1);
+
+    int state_idx = 0;
+    for (auto image_it = all_image_frame.begin();
+         image_it != all_image_frame.end(); ++image_it)
     {
-        frame_it->second.orientation = frame_l->second.orientation * Q[i];  //R_Ci_Cl -> R_Ci_W
-        frame_it->second.position = frame_b->second.position + frame_l->second.orientation * (T[i] - T[0]);  //T_C_W  
-        frame_it->second.TCI();
-        std::cout << std::setiosflags(std::ios::fixed) << std::setprecision(10.4) << "Quat:  " << Q[i].x() << "  " << Q[i].y() << "  " << Q[i].z() << "  " << Q[i].w() << std::endl;
+        while (state_idx + 1 < frame_count && image_it->first > key_times[state_idx] + 1e-4)
+            ++state_idx;
+        if (state_idx >= frame_count)
+            return false;
+
+        auto& image_frame = image_it->second;
+        if (std::fabs(image_it->first - key_times[state_idx]) <= 1e-4)
+        {
+            image_frame.is_key_frame = true;
+            image_frame.R = Q[state_idx].toRotationMatrix() * R_cam0_imu.transpose().matrix();
+            image_frame.T = T[state_idx];
+            continue;
+        }
+
+        const Eigen::Matrix3d R_initial = Q[state_idx].inverse().toRotationMatrix();
+        const Eigen::Vector3d P_initial = -R_initial * T[state_idx];
+        cv::Mat R_initial_cv, rvec, tvec;
+        cv::eigen2cv(R_initial, R_initial_cv);
+        cv::Rodrigues(R_initial_cv, rvec);
+        cv::eigen2cv(P_initial, tvec);
+
+        std::vector<cv::Point3f> pts_3d;
+        std::vector<cv::Point2f> pts_2d;
+        for (const auto& observation : image_frame.points)
+        {
+            auto point_it = sfm_tracked_points.find(observation.first);
+            if (point_it == sfm_tracked_points.end())
+                continue;
+
+            const Triple& point_sfm = point_it->second;
+            pts_3d.emplace_back(
+                point_sfm.x(), point_sfm.y(), point_sfm.z());
+            pts_2d.emplace_back(
+                static_cast<float>(observation.second.x()),
+                static_cast<float>(observation.second.y()));
+        }
+
+        if (pts_3d.size() < 6)
+            return false;
+
+        cv::Mat r_cv;
+        if (!cv::solvePnP(pts_3d, pts_2d, K, cv::Mat(), rvec, tvec, true))
+            return false;
+
+        cv::Rodrigues(rvec, r_cv);
+        Eigen::Matrix3d R_world_to_camera;
+        cv::cv2eigen(r_cv, R_world_to_camera);
+        Eigen::Vector3d t_world_to_camera;
+        cv::cv2eigen(tvec, t_world_to_camera);
+
+        const Eigen::Matrix3d R_camera_to_world =
+            R_world_to_camera.transpose();
+        const Eigen::Vector3d camera_center =
+            R_camera_to_world * (-t_world_to_camera);
+
+        image_frame.is_key_frame = false;
+        image_frame.R = R_camera_to_world * R_cam0_imu.transpose().matrix();
+        image_frame.T = camera_center;
     }
 
-    for (int i = 0; i < cam_states.size(); i++)
+    int state_index = 0;
+    for (auto state_it = cam_states.begin(); state_it != cam_states.end(); ++state_it, ++state_index)
     {
-        std::cout << std::setiosflags(std::ios::fixed) << std::setprecision(10.4) << "Trans: " << T[i].transpose() << std::endl;
+        state_it->second.orientation = frame_l_orientation * Q[state_index];
+        state_it->second.position = frame_l_position + frame_l_orientation * (T[state_index] - frame_l_translation);
+        state_it->second.TCI();
+    }
+
+    for (int i = 0; i < frame_count; ++i)
+    {
+        std::cout << std::setiosflags(std::ios::fixed)
+                  << std::setprecision(10.4)
+                  << "Quat:  " << Q[i].x() << "  " << Q[i].y()
+                  << "  " << Q[i].z() << "  " << Q[i].w() << std::endl;
+    }
+    for (int i = 0; i < frame_count; ++i)
+    {
+        std::cout << std::setiosflags(std::ios::fixed)
+                  << std::setprecision(10.4)
+                  << "Trans: " << T[i].transpose() << std::endl;
+    }
+
+    {
+        std::cout << "\n[VINSDBG][ALL_IMAGE] size="
+                  << all_image_frame.size()
+                  << " window=" << frame_count
+                  << " l=" << l
+                  << " sfm_points=" << sfm_tracked_points.size()
+                  << std::endl;
+
+        std::cout << "[VINSDBG][ALL_IMAGE] index"
+                     "          timestamp(sec)"
+                     "   window   key   points    preint_dt"
+                  << std::endl;
+
+        int image_index = 0;
+        double previous_time = std::numeric_limits<double>::quiet_NaN();
+
+        for (auto image_it = all_image_frame.begin();
+             image_it != all_image_frame.end();
+             ++image_it, ++image_index)
+        {
+            const double timestamp = image_it->first;
+            const hwa_vis::InitializationFrame& frame = image_it->second;
+
+            bool is_window_frame = false;
+            for (const auto& state : cam_states)
+            {
+                if (std::fabs(timestamp - state.second.time) < 1e-4)
+                {
+                    is_window_frame = true;
+                    break;
+                }
+            }
+
+            const double preint_dt = frame.pre_integration
+                ? frame.pre_integration->sum_dt
+                : std::numeric_limits<double>::quiet_NaN();
+
+            std::cout << "[VINSDBG][ALL_IMAGE] "
+                      << std::setw(5) << image_index
+                      << "  " << std::fixed << std::setprecision(9)
+                      << std::setw(18) << timestamp
+                      << "   " << std::setw(6)
+                      << (is_window_frame ? "YES" : "no")
+                      << "   " << std::setw(3)
+                      << (frame.is_key_frame ? "YES" : "no")
+                      << "   " << std::setw(6)
+                      << frame.points.size()
+                      << "   " << std::setw(10)
+                      << std::setprecision(6) << preint_dt;
+
+            if (std::isfinite(previous_time))
+            {
+                const double interval = timestamp - previous_time;
+
+                if (interval > 0.5)
+                    std::cout << "  GAP=" << interval;
+            }
+
+            std::cout << std::endl;
+            previous_time = timestamp;
+        }
+
+        std::cout << "[VINSDBG][ALL_IMAGE] "
+                  << "------------------------------------------------"
+                     "------------------"
+                  << std::endl;
+
+        std::cout << "[VINSDBG][WINDOW_KEYS] ";
+        for (const auto& state : cam_states)
+        {
+            const double stamp = state.second.time;
+            const auto image_it = all_image_frame.find(stamp);
+
+            std::cout << "[" << state.first << ":"
+                      << std::fixed << std::setprecision(9)
+                      << stamp
+                      << ":"
+                      << (image_it != all_image_frame.end()
+                              ? "FOUND" : "MISSING")
+                      << "] ";
+        }
+        std::cout << std::endl;
     }
 
     if (visualInitialAlign())
@@ -1609,45 +1877,54 @@ bool hwa_vis::vis_base::visualInitialAlign()
 {
     Vector x;
     Triple g;
-    bool result = VisualIMUAlignment(cam_states, g, x);
+    bool result = VisualIMUAlignment(all_image_frame, g, x);
     if (!result)
     {
         std::cout << "solve g failed!" << std::endl;
         return false;
     }
 
-    double s = (x.tail<1>())(0);
-    int i = 0;
-    auto frame_b = cam_states.begin();
+    const double s = (x.tail<1>())(0);
 
     hwa_vis::CamStateServer::iterator frame_l = cam_states.begin();
     std::advance(frame_l, refer_id);
 
-    g = frame_l->second.orientation.conjugate() * g;
     SO3 R0 = hwa_vis::vis_base::g2R(g);
-    double yaw = hwa_vis::vis_base::R2ypr(frame_l->second.qnc.toRotationMatrix()).x();
-    R0 = hwa_vis::vis_base::ypr2R(Triple{ yaw , 0, 0 }) * R0;
+    //double yaw = base_att_trans::m2att(frame_l->second.qnc.toRotationMatrix()).x();
+    //R0 = base_att_trans::a2mat(Triple{ yaw , 0, 0 }) * R0;
+    double yaw = R2ypr(frame_l->second.qnc.toRotationMatrix()).x();
+    R0 = ypr2R(Triple{ yaw , 0, 0 }) * R0;
+
     Eigen::Quaterniond orientation_store = frame_l->second.orientation;
     frame_l->second.orientation = frame_l->second.R_e_n.transpose() * R0;
-
     Eigen::Quaterniond delta_q = frame_l->second.orientation * orientation_store.conjugate();
 
-    g = R0 * g; //ENU
-    std::cout << "Gravity N" << g.transpose() << std::endl;
+    std::cout << "Gravity C_l" << g.transpose() << std::endl;
     std::cout << std::setprecision(6) << "Scale: " << s << std::endl;
 
     SO3 rot_diff = delta_q.toRotationMatrix();
-
     Eigen::Vector3d prev_position = Eigen::Vector3d::Zero();
     bool first = true;
+    int i = 0;
+    auto image_it = all_image_frame.begin();
 
     for (auto it = cam_states.begin(); it != cam_states.end(); it++, i++)
     {
-        it->second.pre_integration->repropagate(Triple::Zero(), Bgs[i]);
+        while (image_it != all_image_frame.end() && !image_it->second.is_key_frame) {
+			image_it++;
+        }
+
+        if (image_it == all_image_frame.end()) {
+			std::throw_with_nested(std::runtime_error("No key frame found in all_image_frame for cam_state at time " + std::to_string(it->second.time)));
+            return false;
+        }
+         
+		int j = std::distance(all_image_frame.begin(), image_it);
+
         it->second.orientation = rot_diff * it->second.orientation;
-        it->second.position = rot_diff * s * (it->second.position - frame_b->second.position) + frame_b->second.position;
+        it->second.position = rot_diff * s * (it->second.position - frame_l->second.position) + frame_l->second.position;
         it->second.TCI();
-        it->second.ve = it->second.orientation_b * x.segment<3>(i * 3);
+        it->second.ve = it->second.orientation_b * x.segment<3>(j * 3);
         std::cout << "Velocity " << i << ": " << it->second.ve.transpose() << std::endl;
         it->second.qnb = it->second.R_e_n * it->second.orientation_b;
 
@@ -1661,6 +1938,7 @@ bool hwa_vis::vis_base::visualInitialAlign()
         // Output displacement from previous position
         if (!first)
         {
+            it->second.pre_integration->repropagate(Triple::Zero(), Bgs[i]);
             double displacement = (it->second.position - prev_position).norm();
             std::cout << "  |disp| = " << std::setprecision(4) << displacement;
         }
@@ -1672,36 +1950,40 @@ bool hwa_vis::vis_base::visualInitialAlign()
 
         prev_position = it->second.position;
     }
+
     return true;
 }
 
-bool hwa_vis::vis_base::VisualIMUAlignment(hwa_vis::CamStateServer& camstates, Triple& g, Vector& x)
+bool hwa_vis::vis_base::VisualIMUAlignment(
+    InitializationFrameMap& all_frames, Triple& g, Vector& x)
 {
-    solveGyroscopeBias(camstates);
+    solveGyroscopeBias(all_frames);
 
-    if (LinearAlignment(camstates, g, x))
+    if (LinearAlignment(all_frames, g, x))
         return true;
     else
         return false;
 }
 
-void hwa_vis::vis_base::solveGyroscopeBias(hwa_vis::CamStateServer& camstates)
+void hwa_vis::vis_base::solveGyroscopeBias(InitializationFrameMap& all_frames)
 {
     SO3 A;
     Triple b;
     Triple delta_bg;
     A.setZero();
     b.setZero();
-    hwa_vis::CamStateServer::iterator frame_i;
-    hwa_vis::CamStateServer::iterator frame_j;
-    for (frame_i = camstates.begin(); next(frame_i) != camstates.end(); frame_i++)
+    for (auto frame_i = all_frames.begin();
+         std::next(frame_i) != all_frames.end(); ++frame_i)
     {
-        frame_j = next(frame_i);
+        auto frame_j = std::next(frame_i);
+        if (!frame_j->second.pre_integration)
+            continue;
         Matrix tmp_A(3, 3);
         tmp_A.setZero();
         Vector tmp_b(3);
         tmp_b.setZero();
-        Eigen::Quaterniond q_ij(frame_i->second.orientation_b.conjugate() * frame_j->second.orientation_b);
+        Eigen::Quaterniond q_ij(
+            frame_i->second.R.transpose() * frame_j->second.R);
         // j -> i
         tmp_A = frame_j->second.pre_integration->jacobian.template block<3, 3>(hwa_base::O_R, hwa_base::O_BG);
         tmp_b = 2 * (frame_j->second.pre_integration->delta_q.inverse() * q_ij).vec();
@@ -1713,16 +1995,20 @@ void hwa_vis::vis_base::solveGyroscopeBias(hwa_vis::CamStateServer& camstates)
     for (int i = 0; i < frame_count; i++)
         Bgs[i] += delta_bg;
 
-    for (frame_i = camstates.begin(); next(frame_i) != camstates.end(); frame_i++)
+    for (auto frame_i = all_frames.begin();
+         std::next(frame_i) != all_frames.end(); ++frame_i)
     {
-        frame_j = next(frame_i);
-        frame_j->second.pre_integration->repropagate(Triple::Zero(), Bgs[0]);
+        auto frame_j = std::next(frame_i);
+        if (frame_j->second.pre_integration)
+            frame_j->second.pre_integration->repropagate(
+                Triple::Zero(), Bgs[0]);
     }
 }
 
-bool hwa_vis::vis_base::LinearAlignment(hwa_vis::CamStateServer& camstates, Triple& g, Vector& x)
+bool hwa_vis::vis_base::LinearAlignment(
+    InitializationFrameMap& all_frames, Triple& g, Vector& x)
 {
-    int all_frame_count = camstates.size();
+    const int all_frame_count = static_cast<int>(all_frames.size());
     int n_state = all_frame_count * 3 + 3 + 1;
 
 
@@ -1731,12 +2017,14 @@ bool hwa_vis::vis_base::LinearAlignment(hwa_vis::CamStateServer& camstates, Trip
     Vector b{ n_state };
     b.setZero();
 
-    hwa_vis::CamStateServer::iterator frame_i;
-    hwa_vis::CamStateServer::iterator frame_j;
     int i = 0;
-    for (frame_i = camstates.begin(); next(frame_i) != camstates.end(); frame_i++, i++)
+    for (auto frame_i = all_frames.begin();
+         std::next(frame_i) != all_frames.end(); ++frame_i, ++i)
     {
-        frame_j = next(frame_i);
+        auto frame_j = std::next(frame_i);
+        if (!frame_j->second.pre_integration ||
+            frame_j->second.pre_integration->sum_dt <= 1e-9)
+            continue;
 
         Matrix tmp_A(6, 10);
         tmp_A.setZero();
@@ -1744,14 +2032,17 @@ bool hwa_vis::vis_base::LinearAlignment(hwa_vis::CamStateServer& camstates, Trip
         tmp_b.setZero();
 
         // j -> i
-        double dt = frame_j->second.pre_integration->sum_dt;
+        const double dt = frame_j->second.pre_integration->sum_dt;
+
         tmp_A.block<3, 3>(0, 0) = -dt * SO3::Identity();
-        tmp_A.block<3, 3>(0, 6) = frame_i->second.orientation_b.toRotationMatrix().transpose() * dt * dt / 2 * SO3::Identity();
-        tmp_A.block<3, 1>(0, 9) = frame_i->second.orientation_b.toRotationMatrix().transpose() * (frame_j->second.position - frame_i->second.position) / 100.0;
-        tmp_b.block<3, 1>(0, 0) = frame_j->second.pre_integration->delta_p + frame_i->second.orientation_b.toRotationMatrix().transpose() * frame_j->second.orientation_b.toRotationMatrix() * frame_j->second.Tbc - frame_j->second.Tbc;
+        tmp_A.block<3, 3>(0, 6) = frame_i->second.R.transpose() * dt * dt / 2 * SO3::Identity();
+        tmp_A.block<3, 1>(0, 9) = frame_i->second.R.transpose() * (frame_j->second.T - frame_i->second.T) / 100.0;
+        tmp_b.block<3, 1>(0, 0) = frame_j->second.pre_integration->delta_p + frame_i->second.R.transpose() * frame_j->second.R * t_cam0_imu - t_cam0_imu;
         tmp_A.block<3, 3>(3, 0) = -SO3::Identity();
-        tmp_A.block<3, 3>(3, 3) = frame_i->second.orientation_b.toRotationMatrix().transpose() * frame_j->second.orientation_b.toRotationMatrix();
-        tmp_A.block<3, 3>(3, 6) = frame_i->second.orientation_b.toRotationMatrix().transpose() * dt * SO3::Identity();
+        tmp_A.block<3, 3>(3, 3) =
+            frame_i->second.R.transpose() * frame_j->second.R;
+        tmp_A.block<3, 3>(3, 6) =
+            frame_i->second.R.transpose() * dt * SO3::Identity();
         tmp_b.block<3, 1>(3, 0) = frame_j->second.pre_integration->delta_v;
 
         Eigen::Matrix<double, 6, 6> cov_inv = Eigen::Matrix<double, 6, 6>::Zero();
@@ -1776,11 +2067,11 @@ bool hwa_vis::vis_base::LinearAlignment(hwa_vis::CamStateServer& camstates, Trip
     std::cout << "estimated scale: " << s << std::endl;
     g = x.segment<3>(n_state - 4);
     std::cout << " result g:  " << g.norm() << " " << g.transpose() << std::endl;
-    if (fabs(g.norm() - 9.8) > 1.0 || s < 0)
+    if (fabs(g.norm() - 9.78) > 1.0 || s < 0)
     {
         return false;
     }
-    RefineGravity(camstates, g, x);
+    RefineGravity(all_frames, g, x);
     s = (x.tail<1>())(0) / 100.0;
     (x.tail<1>())(0) = s;
     std::cout << " Refined Gravity:  " << g.norm() << " " << g.transpose() << std::endl;
@@ -1792,12 +2083,13 @@ bool hwa_vis::vis_base::LinearAlignment(hwa_vis::CamStateServer& camstates, Trip
         return true;
 }
 
-void hwa_vis::vis_base::RefineGravity(hwa_vis::CamStateServer& camstates, Triple& g, Vector& x)
+void hwa_vis::vis_base::RefineGravity(
+    InitializationFrameMap& all_frames, Triple& g, Vector& x)
 {
-    Triple g0 = g.normalized() * 9.8;
+    Triple g0 = g.normalized() * 9.78;
     Triple lx, ly;
     //Vector x;
-    int all_frame_count = camstates.size();
+    const int all_frame_count = static_cast<int>(all_frames.size());
     int n_state = all_frame_count * 3 + 2 + 1;
 
     Matrix A{ n_state, n_state };
@@ -1805,16 +2097,18 @@ void hwa_vis::vis_base::RefineGravity(hwa_vis::CamStateServer& camstates, Triple
     Vector b{ n_state };
     b.setZero();
 
-    hwa_vis::CamStateServer::iterator frame_i;
-    hwa_vis::CamStateServer::iterator frame_j;
     for (int k = 0; k < 4; k++)
     {
         Matrix lxly(3, 2);
         lxly = TangentBasis(g0);
         int i = 0;
-        for (frame_i = camstates.begin(); next(frame_i) != camstates.end(); frame_i++, i++)
+        for (auto frame_i = all_frames.begin();
+             std::next(frame_i) != all_frames.end(); ++frame_i, ++i)
         {
-            frame_j = next(frame_i);
+            auto frame_j = std::next(frame_i);
+            if (!frame_j->second.pre_integration ||
+                frame_j->second.pre_integration->sum_dt <= 1e-9)
+                continue;
 
             Matrix tmp_A(6, 9);
             tmp_A.setZero();
@@ -1822,17 +2116,17 @@ void hwa_vis::vis_base::RefineGravity(hwa_vis::CamStateServer& camstates, Triple
             tmp_b.setZero();
 
             // j -> i
-            double dt = frame_j->second.pre_integration->sum_dt;
+            const double dt = frame_j->second.pre_integration->sum_dt;
 
             tmp_A.block<3, 3>(0, 0) = -dt * SO3::Identity();
-            tmp_A.block<3, 2>(0, 6) = frame_i->second.orientation_b.toRotationMatrix().transpose() * dt * dt / 2 * SO3::Identity() * lxly;
-            tmp_A.block<3, 1>(0, 8) = frame_i->second.orientation_b.toRotationMatrix().transpose() * (frame_j->second.position - frame_i->second.position) / 100.0;
-            tmp_b.block<3, 1>(0, 0) = frame_j->second.pre_integration->delta_p + frame_i->second.orientation_b.toRotationMatrix().transpose() * frame_j->second.orientation_b.toRotationMatrix() * frame_j->second.Tbc - frame_j->second.Tbc - frame_i->second.orientation_b.toRotationMatrix().transpose() * dt * dt / 2 * g0;
+            tmp_A.block<3, 2>(0, 6) = frame_i->second.R.transpose() * dt * dt / 2 * SO3::Identity() * lxly;
+            tmp_A.block<3, 1>(0, 8) = frame_i->second.R.transpose() * (frame_j->second.T - frame_i->second.T) / 100.0;
+            tmp_b.block<3, 1>(0, 0) = frame_j->second.pre_integration->delta_p + frame_i->second.R.transpose() * frame_j->second.R * t_cam0_imu - t_cam0_imu - frame_i->second.R.transpose() * dt * dt / 2 * g0;
 
             tmp_A.block<3, 3>(3, 0) = -SO3::Identity();
-            tmp_A.block<3, 3>(3, 3) = frame_i->second.orientation_b.toRotationMatrix().transpose() * frame_j->second.orientation_b.toRotationMatrix();
-            tmp_A.block<3, 2>(3, 6) = frame_i->second.orientation_b.toRotationMatrix().transpose() * dt * SO3::Identity() * lxly;
-            tmp_b.block<3, 1>(3, 0) = frame_j->second.pre_integration->delta_v - frame_i->second.orientation_b.toRotationMatrix().transpose() * dt * SO3::Identity() * g0;
+            tmp_A.block<3, 3>(3, 3) = frame_i->second.R.transpose() * frame_j->second.R;
+            tmp_A.block<3, 2>(3, 6) = frame_i->second.R.transpose() * dt * SO3::Identity() * lxly;
+            tmp_b.block<3, 1>(3, 0) = frame_j->second.pre_integration->delta_v - frame_i->second.R.transpose() * dt * SO3::Identity() * g0;
 
             Eigen::Matrix<double, 6, 6> cov_inv = Eigen::Matrix<double, 6, 6>::Zero();
             cov_inv.setIdentity();
@@ -1853,7 +2147,7 @@ void hwa_vis::vis_base::RefineGravity(hwa_vis::CamStateServer& camstates, Triple
         b = b * 1000.0;
         x = A.ldlt().solve(b);
         Vector dg = x.segment<2>(n_state - 3);
-        g0 = (g0 + lxly * dg).normalized() * 9.8;
+        g0 = (g0 + lxly * dg).normalized() * 9.78;
     }
     g = g0;
 }

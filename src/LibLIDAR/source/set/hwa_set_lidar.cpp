@@ -233,7 +233,10 @@ double hwa_set::set_lidar::dt_lidar_imu()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("dt_lidar_imu");
     str_erase(tmp);
-    double tmp_double = 1; // default value
+    // LiDAR-to-IMU time offset [s]: t_point = t_lidar_stamp + dt_lidar_imu + t_rel.
+    // (The historical default of 1 s was a leftover: the parameter was never
+    // consumed before, so it now has to default to "no offset".)
+    double tmp_double = 0.0;
     if (tmp != "")
         tmp_double = std::stod(tmp);
     return tmp_double;
@@ -542,7 +545,7 @@ int hwa_set::set_lidar::max_edge()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("max_edge");
     str_erase(tmp);
-    int tmp_int = 150; // default value
+    int tmp_int = 0; // default: no overall cap (LIO-SAM per-sector quota applies)
     if (tmp != "")
         tmp_int = std::stoi(tmp);
     return tmp_int;
@@ -552,7 +555,7 @@ int hwa_set::set_lidar::max_plane()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("max_plane");
     str_erase(tmp);
-    int tmp_int = 400; // default value
+    int tmp_int = 0; // default: no cap (the surface voxel leaf sets the density)
     if (tmp != "")
         tmp_int = std::stoi(tmp);
     return tmp_int;
@@ -572,10 +575,20 @@ double hwa_set::set_lidar::feature_voxel_leaf()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("feature_voxel_leaf");
     str_erase(tmp);
-    double tmp_double = 0.2; // default value
+    double tmp_double = 0.4; // default: LIO-SAM odometrySurfLeafSize (outdoor)
     if (tmp != "")
         tmp_double = std::stod(tmp);
     return tmp_double;
+}
+
+int hwa_set::set_lidar::range_image_cols()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("range_image_cols");
+    str_erase(tmp);
+    int tmp_int = 1024; // LIO-SAM default for Ouster; Velodyne commonly uses 1800
+    if (tmp != "")
+        tmp_int = std::stoi(tmp);
+    return tmp_int > 0 ? tmp_int : 1024;
 }
 
 bool hwa_set::set_lidar::intensity_is_time()
@@ -638,11 +651,22 @@ double hwa_set::set_lidar::lidar_proc_freq()
     return tmp_double;
 }
 
+
 bool hwa_set::set_lidar::use_lidar_factor()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("use_lidar_factor");
     str_erase(tmp);
     bool tmp_bool = false; // default value
+    if (tmp != "")
+        tmp_bool = (tmp == "true" || tmp == "1" || tmp == "yes");
+    return tmp_bool;
+}
+
+bool hwa_set::set_lidar::lidar_debug()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("lidar_debug");
+    str_erase(tmp);
+    bool tmp_bool = false; // default: keep the console quiet (and the run fast)
     if (tmp != "")
         tmp_bool = (tmp == "true" || tmp == "1" || tmp == "yes");
     return tmp_bool;
@@ -685,6 +709,24 @@ std::string hwa_set::set_lidar::global_map_color()
     str_erase(tmp);
     if (tmp.empty())
         tmp = "normal";
+    return tmp;
+}
+
+std::string hwa_set::set_lidar::global_map_frame()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_frame");
+    str_erase(tmp);
+    if (tmp.empty())
+        tmp = "ecef";            // historical output: anchored ECEF axes
+    return tmp;
+}
+
+std::string hwa_set::set_lidar::global_map_points()
+{
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("global_map_points");
+    str_erase(tmp);
+    if (tmp.empty())
+        tmp = "all";             // historical output: the stored keyframe clouds
     return tmp;
 }
 

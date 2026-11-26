@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(GVIO LANGUAGES CXX CUDA)
+project(GVIO LANGUAGES CXX)
 
 if(MSVC)
     set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/O2 /Ob2 /Oi /Ot /fp:fast /arch:AVX2 /DNDEBUG /Zi")
@@ -48,8 +48,21 @@ find_package(OpenCV REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(glfw3 REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-find_package(CUDAToolkit REQUIRED)
 find_package(OpenVINO REQUIRED)
+
+option(VIS_WITH_CUDA "Build the CUDA (cv::cuda) vision front-end" OFF)
+
+if(VIS_WITH_CUDA)
+    if(TARGET opencv_cudaimgproc AND TARGET opencv_cudaoptflow AND
+       TARGET opencv_cudafeatures2d AND TARGET opencv_cudaarithm)
+        enable_language(CUDA)
+        find_package(CUDAToolkit REQUIRED)
+        message(STATUS "VIS: CUDA front-end enabled (OpenCV CUDA modules found)")
+    else()
+        message(STATUS "VIS: OpenCV has no CUDA modules -> CUDA front-end disabled")
+        set(VIS_WITH_CUDA OFF)
+    endif()
+endif()
 
 add_definitions(-DEIGEN_USE_BLAS)
 add_definitions(-DEIGEN_NO_DEBUG)
@@ -70,3 +83,25 @@ add_subdirectory(${SRC_DIR}/LibQT)
 add_subdirectory(${SRC_DIR}/LibMSF)
 add_subdirectory(${SRC_DIR}/LibFGO)
 add_subdirectory(${SRC_DIR}/LibPICK)
+
+# --- MSVC precompiled-header memory limit ------------------------------------
+# The PCHs of the vision-related projects are large (LibVIS ~354 MB,
+# LibQT ~265 MB, LibFGO ~206 MB, LibMSF ~161 MB).  MSVC's default internal
+# memory limit can be exceeded while creating or using them, which surfaces as
+#   C1076: compiler limit: internal heap limit reached
+#   C3859: failed to create virtual memory for PCH
+# /Zm raises that limit (the default is machine dependent) and is the fix MSVC
+# documents for both errors.  The same value has to be used by the PCH creation
+# and by every compilation that uses it, hence it is set per target.
+# The five targets below are the ones whose PCH is invalidated whenever
+# VIS_WITH_CUDA is toggled: LibVIS defines the switch and the other four
+# inherit it through their PUBLIC link to LibVIS.  Raise the value (e.g.
+# /Zm2000) or extend the list if the same error shows up elsewhere.
+if(MSVC)
+    foreach(_vis_pch_target LibVIS LibQT LibFGO LibMSF LibPICK)
+        if(TARGET ${_vis_pch_target})
+            target_compile_options(${_vis_pch_target} PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:/Zm1000>)
+        endif()
+    endforeach()
+endif()

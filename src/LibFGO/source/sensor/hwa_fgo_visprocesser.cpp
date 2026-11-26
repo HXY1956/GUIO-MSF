@@ -6,12 +6,10 @@
 
 using namespace std;
 
+std::ofstream feature_number_file;
+
 namespace hwa_fgo {
     namespace {
-        // Mirror of fgo_client's GNSS/UWB decision: with an absolute-position
-        // sensor active, loop closure / pose-graph optimization is disabled
-        // and the VINS initialization has to align its yaw to the absolute
-        // world frame.
         bool sensorConfigHasAbsolutePos(hwa_set::set_base* gset)
         {
             hwa_set::set_ign* ign = dynamic_cast<hwa_set::set_ign*>(gset);
@@ -39,22 +37,9 @@ namespace hwa_fgo {
             return gnss || uwb;
         }
 
-        // Local ENU-like frame (x=east, y=north, z=up) for an ECEF position.
-        // Geocentric radial is close enough to the geodetic normal for the
-        // short initialization window.
         Eigen::Matrix3d ecefLocalUpFrameVis(const Eigen::Vector3d& pos_ecef)
         {
-            const Eigen::Vector3d up = pos_ecef.normalized();
-            Eigen::Vector3d east = Eigen::Vector3d::UnitZ().cross(up);
-            if (east.norm() < 1e-9)
-                east = Eigen::Vector3d::UnitY();
-            east.normalize();
-            const Eigen::Vector3d north = up.cross(east);
-            Eigen::Matrix3d C;
-            C.row(0) = east.transpose();
-            C.row(1) = north.transpose();
-            C.row(2) = up.transpose();
-            return C;
+            return hwa_base::Cen(hwa_base::Cart2Geod(pos_ecef, false));
         }
 
         double normalizeAngleRad(double a)
@@ -67,6 +52,7 @@ namespace hwa_fgo {
 
     visprocesser::visprocesser(const baseprocesser& B, int ID, base_data* data) : baseprocesser(B, VIS_NODE), cam_group_id(ID),
         vis_base(_gset.get(), ID), imgdata(dynamic_cast<vis_data*>(data)){
+        _ensureBiasStorageCapacity();
         beg.from_secs(dynamic_cast<set_vis*>(_gset.get())->start(cam_group_id));
         end.from_secs(dynamic_cast<set_vis*>(_gset.get())->end(cam_group_id));
         ric[0] = R_cam0_imu;
@@ -77,16 +63,29 @@ namespace hwa_fgo {
         }
         _fgo_info->_para_td[0][0] = 0.0;
 		double FOCAL_LENGTH = dynamic_cast<set_vis*>(_gset.get())->cam0_intrinsics(cam_group_id)[0];
-        ProjectionFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Eigen::Matrix2d::Identity();
-        ProjectionTdFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Eigen::Matrix2d::Identity();
+        ProjectionFactor::sqrt_info = FOCAL_LENGTH / _fgo_info->_pixel_error * Eigen::Matrix2d::Identity();
+        ProjectionTdFactor::sqrt_info = FOCAL_LENGTH / _fgo_info->_pixel_error * Eigen::Matrix2d::Identity();
+        ProjectionRightFactor::sqrt_info = FOCAL_LENGTH / _fgo_info->_pixel_error * Eigen::Matrix2d::Identity();
         TimeStamp = beg;
 
+        std::filesystem::path save_dir = std::filesystem::current_path() / "tracked_image";
+        std::filesystem::create_directories(save_dir);
+
+        for (const auto& entry : std::filesystem::directory_iterator(save_dir)) {
+            std::filesystem::remove_all(entry.path());
+        }
+
         _init_posegraph();
+
+        make_dir("output\\feature.txt");
+        std::ofstream("output\\feature.txt", std::ios::out | std::ios::trunc);
+        feature_number_file.open("output\\feature.txt", std::ios::app);
     };
 
     visprocesser::visprocesser(std::shared_ptr<set_base> gset, std::string site, int ID, base_log spdlog, base_data* data, base_time _beg, base_time _end) : baseprocesser(gset, spdlog, site, VIS_NODE, _beg, _end),
         cam_group_id(ID), vis_base(gset.get(), ID), imgdata(dynamic_cast<vis_data*>(data))
     {
+        _ensureBiasStorageCapacity();
         beg.from_secs(dynamic_cast<set_vis*>(_gset.get())->start(cam_group_id));
         end.from_secs(dynamic_cast<set_vis*>(_gset.get())->end(cam_group_id));
         ric[0] = R_cam0_imu;
@@ -97,48 +96,111 @@ namespace hwa_fgo {
         }
         _fgo_info->_para_td[0][0] = 0.0;
         double FOCAL_LENGTH = dynamic_cast<set_vis*>(_gset.get())->cam0_intrinsics(cam_group_id)[0];
-        ProjectionFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Eigen::Matrix2d::Identity();
-        ProjectionTdFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Eigen::Matrix2d::Identity();
+        ProjectionFactor::sqrt_info = FOCAL_LENGTH / _fgo_info->_pixel_error * Eigen::Matrix2d::Identity();
+        ProjectionTdFactor::sqrt_info = FOCAL_LENGTH / _fgo_info->_pixel_error * Eigen::Matrix2d::Identity();
+        ProjectionRightFactor::sqrt_info = FOCAL_LENGTH / _fgo_info->_pixel_error * Eigen::Matrix2d::Identity();
         TimeStamp = beg;
 
+        std::filesystem::path save_dir = std::filesystem::current_path() / "tracked_image";
+        std::filesystem::create_directories(save_dir);
+
+        for (const auto& entry : std::filesystem::directory_iterator(save_dir)) {
+            std::filesystem::remove_all(entry.path());
+        }
+
         _init_posegraph();
+
+        make_dir("output\\feature.txt");
+        std::ofstream("output\\feature.txt", std::ios::out | std::ios::trunc);
+        feature_number_file.open("output\\feature.txt", std::ios::app);
     };
+
+    void visprocesser::_ensureBiasStorageCapacity()
+    {
+        const size_t required = static_cast<size_t>(
+            std::max(_fgo_info->_window_size, 1));
+        if (Bgs.size() >= required && Bas.size() >= required)
+            return;
+
+        std::cout << "[VIS][WARN] camera bias storage (max_cam_state_size="
+                  << Bgs.size() << ") is smaller than FGO window_size="
+                  << required << "; resizing" << std::endl;
+        Bgs.resize(required, Triple::Zero());
+        Bas.resize(required, Triple::Zero());
+    }
+
+    void visprocesser::_init_extrinsic_prior()
+    {
+        _ex_prior_enabled = false;
+
+        if (!imgproc || !imgproc->estimate_extrinsic)
+            return;
+
+        _ex_prior_rot = Eigen::Quaterniond(ric[0].matrix());
+        _ex_prior_rot.normalize();
+        _ex_prior_t = tic[0];
+
+        const Triple rot_var_deg2 = imgproc->initial_cam_extrinsic_rotation_cov;
+        const Triple tra_var_m2 = imgproc->initial_cam_extrinsic_translation_cov;
+        const double deg2rad = 3.14159265358979323846 / 180.0;
+
+        for (int i = 0; i < 3; i++)
+        {
+            double sr = std::sqrt(std::fabs(rot_var_deg2(i))) * deg2rad;
+            double st = std::sqrt(std::fabs(tra_var_m2(i)));
+            if (!std::isfinite(sr) || sr < 1e-9) sr = 1e-9;
+            if (!std::isfinite(st) || st < 1e-9) st = 1e-9;
+            _ex_prior_sigma_rot(i) = sr;
+            _ex_prior_sigma_t(i) = st;
+        }
+
+        _ex_prior_enabled = true;
+
+        std::cout << "[VIS][extprior] camera-IMU extrinsic prior ON (anchor = the"
+            " configured extrinsic): sigma_rot=("
+            << _ex_prior_sigma_rot(0) << ", " << _ex_prior_sigma_rot(1) << ", "
+            << _ex_prior_sigma_rot(2) << ") rad, sigma_t=("
+            << _ex_prior_sigma_t(0) << ", " << _ex_prior_sigma_t(1) << ", "
+            << _ex_prior_sigma_t(2) << ") m  [from initial_extrinsic_rotation_cov"
+            " deg^2 / initial_extrinsic_translation_cov m^2]" << std::endl;
+    }
 
     void visprocesser::_init_posegraph()
     {
-        if (!dynamic_cast<set_vis*>(_gset.get())->loop_closure(cam_group_id))
-            return;
+        std::cout << "[PG][relo] feedback baseline: VINS-Mono relative loop "
+                     "pose (PG updates its own drift)" << std::endl;
 
-        if (sensorConfigHasAbsolutePos(_gset.get()))
-        {
-            const bool forced =
-                dynamic_cast<set_vis*>(_gset.get())->force_pose_graph(cam_group_id);
-            if (!forced)
-            {
-                std::cout << "[PG] disabled: GNSS/UWB absolute constraint active "
-                          << "(loop closure & pose-graph optimization off; set "
-                          << "<force_pose_graph> true </force_pose_graph> to override)"
-                          << std::endl;
-                return;
-            }
-            std::cout << "[PG] WARNING: pose graph forced on while GNSS/UWB "
-                      << "absolute constraints are active; loop closure and the "
-                      << "absolute factors will both constrain the global pose"
-                      << std::endl;
-        }
+        set_vis* vis_set = dynamic_cast<set_vis*>(_gset.get());
+        const bool abs_active = sensorConfigHasAbsolutePos(_gset.get());
+        _loop_closure_enabled = vis_set->loop_closure(cam_group_id) && !abs_active;
+        _fast_relocalization = vis_set->fast_relocalization(cam_group_id);
+        const int min_loop_num = vis_set->min_loop_num(cam_group_id);
 
 		auto img_proc_ptr = imgproc.get();
 
         posegraph_ = std::make_unique<hwa_pg::PGPoseGraph>();
+        posegraph_->setLoopClosureEnabled(_loop_closure_enabled);
+        posegraph_->setMinLoopNum(min_loop_num);
+        posegraph_->setFastRelocalization(_fast_relocalization);
+        posegraph_->setKeyframeThinning(10, 0.0, 0.0);
         posegraph_->setCamera(R_cam0_imu, t_cam0_imu,
                               cam0_intrinsics, img_proc_ptr->cam0_distortion_coeffs, distortion2str(img_proc_ptr->cam0_distortion_model));
-        posegraph_->setVocabularyPath(dynamic_cast<set_vis*>(_gset.get())->vocabulary(cam_group_id));
-        posegraph_->setBriefPattern(dynamic_cast<set_vis*>(_gset.get())->brief_pattern(cam_group_id));
-        std::cout << "[PG] visworker pose graph + loop closure enabled" << std::endl;
+        if (_loop_closure_enabled)
+            posegraph_->setVocabularyPath(vis_set->vocabulary(cam_group_id));
+        posegraph_->setBriefPattern(vis_set->brief_pattern(cam_group_id));
+        std::cout << "[PG] visworker pose graph thread ON (loop closure "
+                  << (_loop_closure_enabled ? "ON" : "OFF")
+                  << ", fast_relocalization "
+                  << (_fast_relocalization ? "ON" : "OFF")
+                  << ", min_loop_num " << min_loop_num
+                  << (abs_active ? ", disabled by GNSS/UWB" : "") << ")" << std::endl;
+
+        _init_extrinsic_prior();
     }
 
     visprocesser::~visprocesser() {
         if (TimeCostDebugOutFile.is_open()) TimeCostDebugOutFile.close();
+        if (feature_number_file.is_open()) feature_number_file.close();
     };
 
     std::string camstate_id2str(const hwa_vis::CamStateIDType& id)
@@ -177,6 +239,7 @@ namespace hwa_fgo {
             }
 
             case GPU: {
+#ifdef VIS_WITH_CUDA
                 auto iter_gpu = dynamic_cast<vis_imgproc<cv::cuda::GpuMat>*>(imgproc.get());
                 if (!stereo) {
                     iter_gpu->imageGroup.first = img_t;
@@ -187,6 +250,20 @@ namespace hwa_fgo {
                     iter_gpu->imageGroup.second.first.upload(cv::imread(get_curr_imgpath().img0_path, 0));
                     iter_gpu->imageGroup.second.second.upload(cv::imread(get_curr_imgpath().img1_path, 0));
                 }
+#else
+                // VIS_WITH_CUDA unset: vis_base already substituted the CPU
+                // front-end, so the image buffers are cv::Mat.
+                auto iter_cpu = dynamic_cast<vis_imgproc<cv::Mat>*>(imgproc.get());
+                if (!stereo) {
+                    iter_cpu->imageGroup.first = img_t;
+                    iter_cpu->imageGroup.second.first = cv::imread(get_curr_imgpath().img0_path, 0);
+                }
+                else {
+                    iter_cpu->imageGroup.first = img_t;
+                    iter_cpu->imageGroup.second.first = cv::imread(get_curr_imgpath().img0_path, 0);
+                    iter_cpu->imageGroup.second.second = cv::imread(get_curr_imgpath().img1_path, 0);
+                }
+#endif
                 break;
             }
             }
@@ -261,9 +338,164 @@ namespace hwa_fgo {
         return true;
     }
 
+    void visprocesser::removeFailures()
+    {
+        for (auto it = map_server.begin(), it_next = map_server.begin();
+            it != map_server.end(); it = it_next)
+        {
+            it_next++;
+
+            if (it->second.solver_flag == 2)
+                map_server.erase(it);
+        }
+    }
+
+    void visprocesser::collectVisualFeatureMap(
+        std::vector<std::pair<double, Eigen::Vector3d>>& live,
+        std::vector<std::pair<double, Eigen::Vector3d>>& all, bool& replace)
+    {
+        live.clear();
+        all.clear();
+        replace = false;
+
+        if (map_server.empty() && _vis_map_points.empty())
+            return;
+
+        const int    kMinObs = 2;           // VINS: used_num >= 2
+        const double kMinDepth = 0.3;       // [m]
+        const double kMaxDepth = 40.0;      // [m]
+        const double kMaxReprojPx = 3.0;    // [px] RMS per landmark, 0 -> off
+        const double kAnchorMature = _fgo_info->_window_size * 0.75;
+        const double fx = cam0_intrinsics(0);
+
+        std::vector<double> alive;
+        alive.reserve(map_server.size());
+        long n_cand = 0, n_young = 0, n_range = 0, n_reproj = 0;
+        for (auto& it_per_id : map_server)
+        {
+            auto& feature = it_per_id.second;
+            ++n_cand;
+            if (feature.solver_flag != 1 || feature.inv_depth <= 0.0)
+                continue;
+
+            const int node = feature.start_frame;
+            if (node < 0 || node >= _fgo_info->rover_count)
+                continue;
+            if ((int)feature.observations.size() < kMinObs)
+                continue;
+            if (node > kAnchorMature || node >= _fgo_info->_window_size - 3)
+            {
+                ++n_young;
+                continue;
+            }
+
+            auto first = feature.observations.find(feature.start_frame_id);
+            if (first == feature.observations.end())
+                continue;
+
+            const double z = 1.0 / feature.inv_depth;
+            if (z < kMinDepth || z > kMaxDepth)
+            {
+                ++n_range;
+                continue;
+            }
+
+            const Eigen::Vector3d pc(first->second.position(0) * z,
+                first->second.position(1) * z, z);
+            const Eigen::Vector3d p_raw =
+                _fgo_info->_Rs[node] * (ric[0] * pc + tic[0]) + _fgo_info->_Ps[node];
+
+            if (kMaxReprojPx > 0.0 && fx > 1e-6)
+            {
+                const auto& node_index = _node_index_copy();
+                auto it = std::find(node_index.begin(), node_index.end(), node);
+                int imu_j = (it != node_index.end())
+                    ? (int)std::distance(node_index.begin(), it) - 1 : -2;
+                double sum2 = 0.0;
+                int cnt = 0;
+                bool bad = false;
+                for (auto& ob : feature.observations)
+                {
+                    ++imu_j;
+                    if (imu_j < 0 || imu_j >= (int)node_index.size()) { bad = true; break; }
+                    const int node_j = node_index[imu_j];
+                    if (node_j < 0 || node_j >= _fgo_info->rover_count) { bad = true; break; }
+                    if (node_j == node) continue;      // the anchor view itself
+                    const Eigen::Vector3d p_imu_j =
+                        _fgo_info->_Rs[node_j].transpose() * (p_raw - _fgo_info->_Ps[node_j]);
+                    const Eigen::Vector3d p_cam_j = ric[0].transpose() * (p_imu_j - tic[0]);
+                    if (!(p_cam_j.z() > 1e-3)) { bad = true; break; }
+                    const Eigen::Vector2d r =
+                        (p_cam_j.head<2>() / p_cam_j.z() - ob.second.position.head<2>()) * fx;
+                    sum2 += r.squaredNorm();
+                    ++cnt;
+                }
+                if (bad || cnt <= 0 || std::sqrt(sum2 / cnt) > kMaxReprojPx)
+                {
+                    ++n_reproj;
+                    continue;
+                }
+            }
+
+            vis_map_point& rec = _vis_map_points[feature.id];
+            rec.raw_ecef = p_raw;
+            rec.anchor_time = _fgo_info->_Time[node];
+            alive.push_back(static_cast<double>(feature.id));
+        }
+
+        {
+            static long vis_gate_tick = 0;
+            if (++vis_gate_tick % 100 == 0)
+                std::cout << "[VIS][view] landmark gates: candidates=" << n_cand
+                          << " young=" << n_young << " range=" << n_range
+                          << " reproj=" << n_reproj << " kept=" << alive.size()
+                          << " stored=" << _vis_map_points.size() << std::endl;
+        }
+
+        const size_t pg_ver = poseGraphVersion();
+        replace = (pg_ver != _vis_map_pg_version);
+        _vis_map_pg_version = pg_ver;
+
+        Eigen::Matrix3d dR = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d dt = Eigen::Vector3d::Zero();
+
+        auto place = [&](const vis_map_point& rec, Eigen::Vector3d& out) {
+            out = rec.raw_ecef;
+
+            if (pg_ver == 0 || !posegraph_)
+                return;
+            if (posegraph_->getPoseCorrectionAt(rec.anchor_time, dR, dt, 1.0))
+                out = dR * rec.raw_ecef + dt;
+        };
+
+        live.reserve(alive.size());
+        for (size_t i = 0; i < alive.size(); i++)
+        {
+            auto it = _vis_map_points.find(alive[i]);
+            if (it == _vis_map_points.end())
+                continue;
+            Eigen::Vector3d p;
+            place(it->second, p);
+            live.push_back(std::make_pair(it->first, p));
+        }
+
+        if (!replace)
+            return;
+
+        all.reserve(_vis_map_points.size());
+        for (auto it = _vis_map_points.begin(); it != _vis_map_points.end(); ++it)
+        {
+            Eigen::Vector3d p;
+            place(it->second, p);
+            all.push_back(std::make_pair(it->first, p));
+        }
+    }
+
     void visprocesser::resetDepth() {
         for (auto& it_per_id : map_server) {
             it_per_id.second.inv_depth = -1;
+            it_per_id.second.solver_flag = 0;
+            it_per_id.second.initial_flag = 0;
         }
     }
 
@@ -274,10 +506,10 @@ namespace hwa_fgo {
             auto& feature = it_per_id.second;
             int used_num = feature.observations.size();
             int start_frame = feature.start_frame;
-            if (!(used_num >= 2 && start_frame < _fgo_info->_window_size - 3))
+            if (!(used_num >= 2 && start_frame < _fgo_info->rover_count - 3))
                 continue;
 
-            if (feature.inv_depth > 0)
+            if (feature.inv_depth > 0 && feature.initial_flag)
                 continue;
 
             int node_i = start_frame;
@@ -297,38 +529,6 @@ namespace hwa_fgo {
             P0.leftCols<3>() = Eigen::Matrix3d::Identity();
             P0.rightCols<1>() = Eigen::Vector3d::Zero();
 
-            //std::cout
-            //    << "\n========== Feature ==========\n";
-
-            //std::cout
-            //    << "feature id = "
-            //    << it_per_id.first
-            //    << std::endl;
-
-
-            //std::cout
-            //    << "obs size = "
-            //    << feature.observations.size()
-            //    << std::endl;
-
-
-            //std::cout
-            //    << "start frame = "
-            //    << feature.start_frame
-            //    << std::endl;
-
-
-            //std::cout
-            //    << "t0 = "
-            //    << t0.transpose()
-            //    << std::endl;
-
-
-            //std::cout
-            //    << "R0 = \n"
-            //    << R0
-            //    << std::endl;
-
             for (auto& it_per_frame : feature.observations)
             {
                 imu_j++;
@@ -345,95 +545,20 @@ namespace hwa_fgo {
                 Eigen::Vector3d f = point.normalized();
                 svd_A.row(svd_idx++) = f[0] * P.row(2) - f[2] * P.row(0);
                 svd_A.row(svd_idx++) = f[1] * P.row(2) - f[2] * P.row(1);
-
-                //std::cout
-                //    << "\n---- observation ----\n";
-
-                //std::cout
-                //    << "imu_j = "
-                //    << imu_j
-                //    << std::endl;
-
-
-                //std::cout
-                //    << "t1 = "
-                //    << t1.transpose()
-                //    << std::endl;
-
-
-                //std::cout
-                //    << "relative t = "
-                //    << t.transpose()
-                //    << std::endl;
-
-
-                //std::cout
-                //    << "relative R=\n"
-                //    << R
-                //    << std::endl;
-
-
-                //std::cout
-                //    << "feature point = "
-                //    << point.transpose()
-                //    << std::endl;
-
-
-                //std::cout
-                //    << "bearing f = "
-                //    << f.transpose()
-                //    << std::endl;
-
-
-                if (imu_i == imu_j)
-                    continue;
             }
             Eigen::Vector4d svd_V = Eigen::JacobiSVD<Eigen::MatrixXd>(svd_A, Eigen::ComputeThinV).matrixV().rightCols<1>();
             double svd_method = svd_V[2] / svd_V[3];
 
-            feature.inv_depth = 1.0 /svd_method;
-
-            //std::cout
-            //    << "V = "
-            //    << svd_V.transpose()
-            //    << std::endl;
-
-
-            //std::cout
-            //    << "depth = "
-            //    << svd_method
-            //    << std::endl;
-
-
-            //std::cout
-            //    << "inv depth = "
-            //    << feature.inv_depth
-            //    << std::endl;
-
-
-            //std::cout
-            //    << "============================\n";
-
-            if (feature.inv_depth > 10)
-            {
-                feature.inv_depth = -1;
+            feature.initial_flag = 0;
+            if (svd_method >= 0.1 && std::isfinite(svd_method)){
+                feature.inv_depth = 1.0 / svd_method;
+                feature.initial_flag = 1;
+            }
+            else {
+                feature.inv_depth = 0.2;
+                feature.initial_flag = 1;
             }
         }
-    // DEBUG(temp): inverse-depth scale statistics (remove after diagnosis)
-    {
-        static int dbg_call = 0;
-        if (dbg_call < 20) {
-            int cnt = 0;
-            double sum = 0, mn = 1e9, mx = 0;
-            for (auto& it : map_server) {
-                const double d = it.second.inv_depth;
-                if (d > 0) { cnt++; sum += d; if (d < mn) mn = d; if (d > mx) mx = d; }
-            }
-            //if (cnt > 0)
-            //    printf("[VIS] depth stats cnt=%d avg=%.4f min=%.4f max=%.4f\n", cnt, sum / cnt, mn, mx);
-            dbg_call++;
-        }
-    }
     }
 
     void visprocesser::_write_calib()
@@ -460,9 +585,83 @@ namespace hwa_fgo {
         return;
     }
 
+    void visprocesser::appendInitializationFrame()
+    {
+        if (_pointcloud.features.empty())
+            return;
+
+        double time = dTime();
+        hwa_vis::InitializationFrame frame;
+        frame.time = time;
+        for (const auto& feature : _pointcloud.features)
+        {
+            frame.points[feature.id] =
+                Eigen::Vector2d(feature.cam0_point.x, feature.cam0_point.y);
+        }
+
+        const double previous_time = all_image_frame.empty()
+            ? time : all_image_frame.rbegin()->first;
+        if (time > previous_time + 1e-9 && !_fgo_info->_imu_history.empty())
+        {
+            const auto upper = _fgo_info->_imu_history.upper_bound(previous_time);
+            if (upper != _fgo_info->_imu_history.end())
+            {
+                Eigen::Vector3d acc_0;
+                Eigen::Vector3d gyr_0;
+                if (upper != _fgo_info->_imu_history.begin())
+                {
+                    const auto prev = std::prev(upper);
+                    acc_0 = prev->second.first;
+                    gyr_0 = prev->second.second;
+                }
+                else
+                {
+                    acc_0 = upper->second.first;
+                    gyr_0 = upper->second.second;
+                }
+
+                auto pre = std::make_shared<hwa_base::IntegrationBase>(
+                    acc_0, gyr_0, _fgo_info->_Bas[0], _fgo_info->_Bgs[0]);
+                pre->init_ins(_fgo_info->_acc_n, _fgo_info->_acc_w,
+                              _fgo_info->_gyr_n, _fgo_info->_gyr_w,
+                              _fgo_info->_gravity);
+
+                double last_time = previous_time;
+                Eigen::Vector3d last_acc = acc_0;
+                Eigen::Vector3d last_gyr = gyr_0;
+                auto it = upper;
+                while (it != _fgo_info->_imu_history.end() &&
+                       it->first < time - 1e-9)
+                {
+                    const double dt = it->first - last_time;
+                    if (dt > 1e-9)
+                    {
+                        pre->push_back(dt, it->second.first, it->second.second);
+                        last_time = it->first;
+                        last_acc = it->second.first;
+                        last_gyr = it->second.second;
+                    }
+                    ++it;
+                }
+
+                if (time > last_time + 1e-9)
+                {
+                    if (it != _fgo_info->_imu_history.end())
+                        pre->push_back(time - last_time,
+                                       it->second.first, it->second.second);
+                    else
+                        pre->push_back(time - last_time, last_acc, last_gyr);
+                }
+                frame.pre_integration = std::move(pre);
+            }
+        }
+
+        all_image_frame[time] = std::move(frame);
+    }
+
     bool visprocesser::align_vins() {
 
-        if (_fgo_info->rover_count < _fgo_info->_window_size - 1 || _initial_last_time == _fgo_info->_Time[_fgo_info->rover_count - 1]) {
+        if (_fgo_info->rover_count < _fgo_info->_window_size || _initial_last_time == _fgo_info->_Time[_fgo_info->rover_count - 1]) {
             return 0;
         }
 		_initial_last_time = _fgo_info->_Time[_fgo_info->rover_count - 1];
@@ -499,11 +698,10 @@ namespace hwa_fgo {
 		frame_count = _fgo_info->rover_count;
 
         if (initialStructure()) {
-            // With GNSS/UWB absolute constraints the yaw of the pure VINS
-            // solution is observable; rotate the whole window so the VIO
-            // displacement matches the absolute displacement.
-            //if (sensorConfigHasAbsolutePos(_gset.get()))
-            //    alignVinsYawFromAbsoluteMotion();
+
+			std::cout << "initial finish t: " << TimeStamp.sow() + TimeStamp.dsec() << std::endl;
+            if (sensorConfigHasAbsolutePos(_gset.get()))
+                alignVinsYawFromAbsoluteMotion();
             align_feedback();
 			resetDepth();
             initializeDepth();
@@ -514,6 +712,9 @@ namespace hwa_fgo {
                 _fgo_info->_Bgs[i] = Bgs[i];
             }
             _sins->eb = Bgs[frame_count - 1];
+
+            if (fail_flag == FailFlag::SFM_FAIL)
+                _fgo_info->_margin_flag = fgo_info::MARGIN_OLD;
         }
 
         return 0;
@@ -529,7 +730,7 @@ namespace hwa_fgo {
 
         _sins->Ceb = hwa_base::base_att_trans::q2mat(_sins->qeb);
         _sins->pos = Cart2Geod(_sins->pos_ecef, false);
-        _sins->eth.Update(_sins->pos, _sins->vn);
+        _sins->eth.Update(_sins->pos, _sins->eth.Cne * _sins->ve);
         _sins->vn = _sins->eth.Cne * _sins->ve;
         _sins->qnb = hwa_base::base_att_trans::m2qua(_sins->eth.Cne) * _sins->qeb;
         _sins->att = hwa_base::base_att_trans::q2att(_sins->qnb);
@@ -550,8 +751,8 @@ namespace hwa_fgo {
         std::cout << " Refined Acc Bias: " << _sins->db.transpose() << std::endl;
         std::cout << " Rotation Matrix Rnb: " << std::endl << _sins->Cnb << std::endl;
 
-        Triple ypr = hwa_vis::vis_base::R2ypr(_sins->Cnb);
-        std::cout << "Yaw: " << ypr(0) << "Pitch: " << ypr(1) << "Roll: " << ypr(2) << std::endl;
+        Triple ypr = base_att_trans::m2att(_sins->Cnb);
+        std::cout << "Yaw: " << ypr(2) << "Pitch: " << ypr(0) << "Roll: " << ypr(1) << std::endl;
     }
 
     void visprocesser::alignVinsYawFromAbsoluteMotion()
@@ -639,26 +840,45 @@ namespace hwa_fgo {
     {
         base_scopedtimer Timer("_processCamEpoch", TimeCostDebugOutFile, imgproc->TimeCostOut);
 
-		double time = TimeStamp.sow() + TimeStamp.dsec();
+		double time = TimeStamp.sow() + TimeStamp.dsec() - dt_cam0_imu;
 
         _pointcloud = imgproc->ProcessBatch();
         _imgproc_count++;
+
         cam_state_id = cam_next_id++;
         pre_cam_state_id = cam_state_id - 1;
 
         cv::Mat frame = imgproc->get_out_img();
+        //save_frame(frame);
+
         std::string window_name = "Cam Group " + std::to_string(cam_group_id);
+        static std::set<std::string> img_win_created;
+        if (img_win_created.insert(window_name).second)
+            cv::namedWindow(window_name, cv::WINDOW_NORMAL);
         cv::imshow(window_name, frame);
         cv::waitKey(1);
 
-        if (!checkStaticMotion() && keyframeCheck())
+        if (_fgo_info->_solver_flag == INITIAL)
+            appendInitializationFrame();
+
+         isKeyFrame = keyframeCheckVins(_fgo_info->rover_count, time);
+        //isKeyFrame = !checkStaticMotion() && keyframeCheck();
+        //if (!isKeyFrame)
+        //    return NO_MEAS;
+
+        _set_frame_pose();
+        addFeatureObservations();
+        initializeDepth();
+
+        if (isKeyFrame)
         {
-            _set_frame_pose();
-            addFeatureObservations();
-            initializeDepth();
+            _fgo_info->_margin_flag = fgo_info::MARGIN_OLD;
+            _fgo_info->_margin_drop_index = 0;
         }
-        else {
-            return NO_MEAS;
+        else
+        {
+            _fgo_info->_margin_flag = fgo_info::MARGIN_SECOND_NEW;
+            _fgo_info->_margin_drop_index = _fgo_info->rover_count - 2;
         }
 
         return VIS_MEAS;
@@ -683,16 +903,25 @@ namespace hwa_fgo {
         raw.time = _fgo_info->_Time[node];
         raw.rot = _fgo_info->_Rs[node];
         raw.pos = _fgo_info->_Ps[node];
+
+        raw.R_cb = ric[0];
+        raw.t_cb = tic[0];
         raw.image_path = get_curr_imgpath().img0_path;
+		raw.equalize = imgproc->equalize;
 
         const double fx = cam0_intrinsics(0), fy = cam0_intrinsics(1);
         const double cx = cam0_intrinsics(2), cy = cam0_intrinsics(3);
 
         std::vector<cv::Point2f> norm_points;
 
+        int feature_index = -1;
+
         for (auto& it : map_server)
         {
             auto& f = it.second;
+            
+            if (f.solver_flag != 1)
+               continue;
             if (f.inv_depth <= 0) continue;
             auto ob = f.observations.find(cam_state_id);
             if (ob == f.observations.end()) continue;
@@ -708,7 +937,7 @@ namespace hwa_fgo {
             Eigen::Vector3d pw = _fgo_info->_Rs[sn] * pb + _fgo_info->_Ps[sn];
             const auto& obs = ob->second.position;
 
-            raw.point_3d.emplace_back((float)pw.x(), (float)pw.y(), (float)pw.z());
+            raw.point_3d.emplace_back(pw);  // keep ECEF in double: float32 quantizes to 0.125..0.5 m
             raw.point_2d_norm.emplace_back((float)obs(0), (float)obs(1));
             raw.point_id.push_back((double)it.first);
             norm_points.emplace_back((float)obs(0), (float)obs(1));
@@ -717,57 +946,164 @@ namespace hwa_fgo {
         // convert normalized observations to (distorted) pixel coordinates for
         // the window-BRIEF matching locations
         if (!norm_points.empty()) {
-            vis_stereo_lk_cpu* imgcpu = dynamic_cast<vis_stereo_lk_cpu*>(imgproc.get());
-            if (imgcpu) {
-                raw.point_2d_uv = imgcpu->distortPoints(
-                    norm_points, imgcpu->_cam0_intrinsics,
-                    imgcpu->_cam0_distortion_model, imgcpu->_cam0_distortion_coeffs);
-            } else if (vis_stereo_vins_cpu* imgvins =
-                       dynamic_cast<vis_stereo_vins_cpu*>(imgproc.get())) {
-                raw.point_2d_uv = imgvins->distortPoints(
-                    norm_points, imgvins->_cam0_intrinsics,
-                    imgvins->_cam0_distortion_model, imgvins->_cam0_distortion_coeffs);
-            } else {
-                for (const auto& p : norm_points)
-                    raw.point_2d_uv.emplace_back((float)(p.x * fx + cx),
-                                                 (float)(p.y * fy + cy));
-            }
+            vis_imgproc_base* imgcpu = imgproc.get();
+            raw.point_2d_uv = imgcpu->distortPoints(
+                norm_points, imgcpu->_cam0_intrinsics,
+                imgcpu->_cam0_distortion_model, imgcpu->_cam0_distortion_coeffs);
         }
+
         return raw;
     }
 
     void visprocesser::updatePoseGraph()
     {
         if (!posegraph_) return;
+        const bool solved_relocalization = _relo_prev_valid_;
+        _reloWindowDriftUpdate();
+        if (solved_relocalization) {
+            // VINS-Mono sends the optimized relative loop pose back to PG
+            // (pubRelocalization -> relo_relative_pose_callback), not the
+            // estimator's drift_correct_r/t.
+            int node = -1;
+            for (int i = 0; i < _fgo_info->rover_count; ++i) {
+                if (std::fabs(_fgo_info->_Time[i] - relo_time_) < 0.01) {
+                    node = i;
+                    break;
+                }
+            }
+            if (node >= 0) {
+                const Eigen::Quaterniond q_relo(
+                    relo_old_pose_[6], relo_old_pose_[3],
+                    relo_old_pose_[4], relo_old_pose_[5]);
+                Eigen::Matrix3d relo_R = q_relo.normalized().toRotationMatrix();
+                Eigen::Vector3d relo_p(relo_old_pose_[0], relo_old_pose_[1],
+                                       relo_old_pose_[2]);
+                if (_fgo_info->_local_window) {
+                    relo_p = _fgo_info->_toEcef(relo_p);
+                    relo_R = _fgo_info->_rotToEcef(relo_R);
+                }
+
+                const Eigen::Vector3d relative_t =
+                    relo_R.transpose() * (_fgo_info->_Ps[node] - relo_p);
+                const Eigen::Matrix3d relative_R =
+                    relo_R.transpose() * _fgo_info->_Rs[node];
+                const Eigen::Quaterniond relative_q(relative_R);
+                const Eigen::Matrix3d C =
+                    _fgo_info->_localYaw().transpose() *
+                    _fgo_info->_R_enu_ecef;
+                const Eigen::Matrix3d loop_R_local = C * _fgo_info->_Rs[node];
+                const Eigen::Matrix3d relo_R_local = C * relo_R;
+                const double relative_yaw = normalizeAngleRad(
+                    std::atan2(loop_R_local(1, 0), loop_R_local(0, 0)) -
+                    std::atan2(relo_R_local(1, 0), relo_R_local(0, 0)));
+                if (posegraph_->updateRelocalizationConstraint(
+                        relo_time_, relative_t, relative_q, relative_yaw)) {
+                    std::cout << "[PG][relo] returned optimized relative loop "
+                                 "pose: |t|=" << relative_t.norm()
+                              << " m yaw=" << relative_yaw * 57.29577951308232
+                              << " deg" << std::endl;
+                }
+            }
+
+            _relo_prev_valid_ = false;
+            relo_active_ = false;
+            relo_obs_.clear();
+        }
+        if (!isKeyFrame) return;
+
         hwa_pg::RawKeyFrame raw = buildRawKeyFrame();
         if (raw.image_path.empty() || raw.point_3d.size() < 10)
             return;
-        posegraph_->addKeyFrame(raw);
 
-        // The pose-graph worker detects loops asynchronously. When a loop is
-        // found it first runs the (slow) 4DoF optimizeGraph and only afterwards
-        // publishes the corrected old-frame anchor. Wait (bounded) for that
-        // anchor so the loop keyframe cannot slide out of the window while the
-        // graph is being optimized; on timeout the loop is skipped.
-        if (posegraph_->isReloPending())
+        if (_abs_pos_provider)
         {
-            if (!posegraph_->waitForReloReady(1000))
-                return;
+            Eigen::Vector3d ap;
+            double asig = 0.0;
+            if (_abs_pos_provider(raw.time, ap, asig) && asig > 1e-3)
+            {
+                raw.has_abs = true;
+                raw.abs_pos_ecef = ap;
+                raw.abs_sigma = asig;
+            }
         }
 
-        // poll the latest relocalization result produced by the worker thread
+        const std::uint64_t ticket = posegraph_->addKeyFrame(raw);
+
+        if (!_loop_closure_enabled || !_fast_relocalization)
+            return;
+
+        if (!posegraph_->waitForKeyFrameProcessed(ticket, 5000)) {
+            std::cout << "[PG][WARN] keyframe " << ticket
+                      << " not processed within 5 s; relocalization result, if "
+                         "any, will be consumed on a later keyframe" << std::endl;
+            return;
+        }
+
         double t = 0.0;
         Eigen::Vector3d old_pos;
         Eigen::Matrix3d old_rot;
+        Eigen::Vector3d ref_pos;
+        Eigen::Matrix3d ref_rot;
         std::vector<std::pair<double, Eigen::Vector2d>> obs;
-        if (posegraph_->getReloResult(t, old_pos, old_rot, obs) && !obs.empty()) {
+        std::uint64_t sequence = 0;
+        if (posegraph_->takeReloResult(t, old_pos, old_rot, ref_pos, ref_rot,
+                                       obs, sequence) &&
+            sequence > _last_relo_sequence_ && !obs.empty()) {
+            _last_relo_sequence_ = sequence;
             relo_active_ = true;
             relo_time_ = t;
-            relo_old_pos_ = old_pos;
-            relo_old_rot_ = old_rot;
+            relo_old_pos_ = _fgo_info->_local_window
+                ? Eigen::Vector3d(_fgo_info->_toLocal(old_pos)) : old_pos;
+            relo_old_rot_ = _fgo_info->_local_window
+                ? _fgo_info->_rotToLocal(old_rot) : old_rot;
+            _relo_ref_pos_ = ref_pos;
+            _relo_ref_rot_ = ref_rot;
             relo_obs_ = obs;
-            std::cout << "[PG] relocalization armed: matches " << obs.size() << std::endl;
+            std::cout << "[PG] relocalization armed #" << sequence
+                      << ": matches " << obs.size() << " (one-shot)" << std::endl;
         }
+    }
+
+    void visprocesser::_reloWindowDriftUpdate()
+    {
+        _relo_drift_valid_ = false;
+        if (!_relo_prev_valid_) return;
+
+        // relo_old_pose_ now holds the SOLVED old-frame pose (window frame).
+        const Eigen::Quaterniond q_post(relo_old_pose_[6], relo_old_pose_[3],
+                                        relo_old_pose_[4], relo_old_pose_[5]);
+        const Eigen::Matrix3d R_post = q_post.normalized().toRotationMatrix();
+        const Eigen::Vector3d t_post(relo_old_pose_[0], relo_old_pose_[1],
+                                     relo_old_pose_[2]);
+        const Eigen::Vector3d anchor = _fgo_info->_local_window
+            ? Eigen::Vector3d(_fgo_info->_anc_ecef)
+            : _relo_prev_pos_;
+        const Eigen::Matrix3d C = _fgo_info->_local_window
+            ? Eigen::Matrix3d(_fgo_info->_localYaw().transpose() * _fgo_info->_R_enu_ecef)
+            : Eigen::Matrix3d(hwa_base::Cen(hwa_base::Cart2Geod(anchor, false)));
+        const Eigen::Matrix3d R_prev_local = C * _relo_prev_rot_;
+        const Eigen::Matrix3d R_post_local = C * R_post;
+        double yaw_corr = std::atan2(R_prev_local(1, 0), R_prev_local(0, 0))
+                        - std::atan2(R_post_local(1, 0), R_post_local(0, 0));
+        while (yaw_corr >  3.14159265358979323846) yaw_corr -= 2.0 * 3.14159265358979323846;
+        while (yaw_corr < -3.14159265358979323846) yaw_corr += 2.0 * 3.14159265358979323846;
+        const Eigen::Matrix3d Rz =
+            Eigen::AngleAxisd(yaw_corr, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        const Eigen::Vector3d prev_pos_local = _fgo_info->_local_window
+            ? _relo_prev_pos_ : C * (_relo_prev_pos_ - anchor);
+        const Eigen::Vector3d post_pos_local = _fgo_info->_local_window
+            ? t_post : C * (t_post - anchor);
+        const Eigen::Vector3d dt_l = prev_pos_local - Rz * post_pos_local;
+
+        // Express the same 4-DoF drift in ECEF regardless of the solver frame.
+        _relo_drift_dR_ = C.transpose() * Rz * C;
+        _relo_drift_dt_ = (anchor - _relo_drift_dR_ * anchor)
+                          + C.transpose() * dt_l;
+        _relo_drift_valid_ = true;
+        std::cout << "[PG][relo] window drift #" << ++_relo_drift_updates_
+                  << " (corrected-anchor): yaw=" << yaw_corr * 57.29577951308232
+                  << " deg |dt|=" << dt_l.norm() << " m (anchor moved "
+                  << (_relo_prev_pos_ - t_post).norm() << " m)" << std::endl;
     }
 
     void visprocesser::_addResidualBlocks(ceres::Problem& problem) {
@@ -776,6 +1112,8 @@ namespace hwa_fgo {
 
         for (int i = 0; i < NUM_OF_CAM; i++)
         {
+            if (i > 0 && !stereo) 
+                break;
             ceres::LocalParameterization* local_parameterization = new PoseLocalParameterization();
             problem.AddParameterBlock(_fgo_info->_para_ex_pose[i], SIZE_POSE, local_parameterization);
             if (!imgproc->estimate_extrinsic)
@@ -785,11 +1123,20 @@ namespace hwa_fgo {
         }
         if (imgproc->estimate_t) {
             problem.AddParameterBlock(_fgo_info->_para_td[0], 1);
-            //problem.SetParameterBlockConstant(_fgo_info->_para_td[0]);
         }
+
+        //if (_ex_prior_enabled)
+        //{
+        //    ceres::CostFunction* extrinsic_prior =
+        //        new ceres::AutoDiffCostFunction<ExtrinsicPriorCost, 6, 7>(
+        //            new ExtrinsicPriorCost(_ex_prior_rot, _ex_prior_t,
+        //                _ex_prior_sigma_rot, _ex_prior_sigma_t));
+        //    problem.AddResidualBlock(extrinsic_prior, nullptr, _fgo_info->_para_ex_pose[0]);
+        //}
 
         int f_m_cnt = 0;
         int feature_index = -1;
+        int average_feature_observations = 0;
 
         //std::cout << setprecision(15) << "ex_pose: " << _fgo_info->_para_ex_pose[0][0] <<" "<< _fgo_info->_para_ex_pose[0][1] << " "
         //    << _fgo_info->_para_ex_pose[0][2] << "\n" << _fgo_info->_para_ex_pose[0][3] << " " << _fgo_info->_para_ex_pose[0][4] << " "
@@ -800,11 +1147,11 @@ namespace hwa_fgo {
         for (auto& it_per_id : map_server)
         {
 			auto& feature = it_per_id.second;
-            if (feature.inv_depth < 0) continue;
+            if (feature.initial_flag != 1) continue;
 
             int used_num = feature.observations.size();
 			int start_frame = feature.start_frame;
-            if (!(used_num >= 2 && start_frame < _fgo_info->_window_size - 3))
+            if (!(used_num >= 2 && start_frame < _fgo_info->rover_count - 3))
                 continue;
 
             ++feature_index;
@@ -838,6 +1185,8 @@ namespace hwa_fgo {
                 }
                 Triple pts_j;
                 pts_j << feature_next_frame.position.head(2), 1;
+                average_feature_observations++;
+
                 if (imgproc->estimate_t)
                 {
                     ProjectionTdFactor* f_td = new ProjectionTdFactor(pts_i, pts_j,
@@ -855,6 +1204,24 @@ namespace hwa_fgo {
                 {
                     ProjectionFactor* f = new ProjectionFactor(pts_i, pts_j);
                     problem.AddResidualBlock(f, loss_function, _fgo_info->_para_pose[node_i], _fgo_info->_para_pose[node_j], _fgo_info->_para_ex_pose[0], _fgo_info->_para_feature[feature_index]);
+                }
+
+                if (stereo && !imgproc->estimate_t)
+                {
+                    const Eigen::Vector2d uv_j_right = feature_next_frame.position.tail<2>();
+                    const bool right_obs_valid =
+                        std::isfinite(uv_j_right.x()) && std::isfinite(uv_j_right.y()) &&
+                        (std::fabs(uv_j_right.x()) > 1e-9 || std::fabs(uv_j_right.y()) > 1e-9);
+                    if (right_obs_valid)
+                    {
+                        Triple pts_j_right;
+                        pts_j_right << uv_j_right, 1;
+                        ProjectionRightFactor* f_right = new ProjectionRightFactor(pts_i, pts_j_right);
+                        problem.AddResidualBlock(f_right, loss_function,
+                            _fgo_info->_para_pose[node_i], _fgo_info->_para_pose[node_j],
+                            _fgo_info->_para_ex_pose[0], _fgo_info->_para_ex_pose[1],
+                            _fgo_info->_para_feature[feature_index]);
+                    }
                 }
 
                 //std::cout << setprecision(10);
@@ -899,53 +1266,17 @@ namespace hwa_fgo {
         //    << _fgo_info->cost - cost_save
         //    << std::endl;
 
+        if (feature_number_file.is_open()) {
+            feature_number_file << dTime() << ": " << feature_index + 1 << " " << double(average_feature_observations) / (feature_index + 1) << "\n";
+        }
+
         _addRelocalizationFactors(problem);
     }
-
-    // Strong prior on the relocalization old-frame pose: the pose is a FREE
-    // variable in the window BA (so an unreliable anchor is not silently
-    // trusted), but it is pulled toward the pose-graph-corrected anchor that
-    // the worker publishes after optimizeGraph.
-    struct ReloPosePrior {
-        ReloPosePrior(const Eigen::Vector3d& t0, const Eigen::Quaterniond& q0, double s)
-            : t0_(t0), q0_(q0), s_(s) {}
-
-        template <typename T>
-        bool operator()(const T* const pose, T* residuals) const {
-            Eigen::Map<const Eigen::Matrix<T, 3, 1>> t(pose);
-            // pose storage is [x,y,z,qx,qy,qz,qw]
-            Eigen::Quaternion<T> q(pose[6], pose[3], pose[4], pose[5]);
-            Eigen::Quaternion<T> q0(T(q0_.w()), T(q0_.x()), T(q0_.y()), T(q0_.z()));
-
-            residuals[0] = (t(0) - T(t0_(0))) * T(s_);
-            residuals[1] = (t(1) - T(t0_(1))) * T(s_);
-            residuals[2] = (t(2) - T(t0_(2))) * T(s_);
-
-            // small-angle rotation residual between the anchor and the pose
-            Eigen::Quaternion<T> dq = q0.conjugate() * q;
-            residuals[3] = dq.x() * T(2.0 * s_);
-            residuals[4] = dq.y() * T(2.0 * s_);
-            residuals[5] = dq.z() * T(2.0 * s_);
-            return true;
-        }
-
-        static ceres::CostFunction* Create(const Eigen::Vector3d& t0,
-                                           const Eigen::Quaterniond& q0, double s) {
-            return new ceres::AutoDiffCostFunction<ReloPosePrior, 6, 7>(
-                new ReloPosePrior(t0, q0, s));
-        }
-
-        Eigen::Vector3d t0_;
-        Eigen::Quaterniond q0_;
-        double s_;
-    };
 
     void visprocesser::_addRelocalizationFactors(ceres::Problem& problem)
     {
         if (!relo_active_ || relo_obs_.empty()) return;
 
-        // the loop (relo) frame = current keyframe that triggered the loop;
-        // find it in the sliding window by timestamp (VINS relo_frame_local_index)
         int node = -1;
         for (int i = 0; i < _fgo_info->rover_count; ++i)
         {
@@ -953,52 +1284,39 @@ namespace hwa_fgo {
         }
         if (node < 0)
         {
-            // relocalized node already slid out of the window
             relo_active_ = false;
             relo_obs_.clear();
+            _relo_prev_valid_ = false;
             return;
         }
 
-        // Old (loop) keyframe pose in ECEF, used as a CONSTANT anchor so the
-        // sliding-window feature structure is pulled toward the old map
-        // observations (VINS FAST_RELOCALIZATION anchors on the old kf pose).
-        relo_old_pose_[0] = relo_old_pos_.x();
-        relo_old_pose_[1] = relo_old_pos_.y();
-        relo_old_pose_[2] = relo_old_pos_.z();
-        Eigen::Quaterniond q_old(relo_old_rot_);
-        relo_old_pose_[3] = q_old.x();
-        relo_old_pose_[4] = q_old.y();
-        relo_old_pose_[5] = q_old.z();
-        relo_old_pose_[6] = q_old.w();
+        _relo_prev_pos_ = _fgo_info->_local_window
+            ? Eigen::Vector3d(_fgo_info->_toLocal(_relo_ref_pos_)) : _relo_ref_pos_;
+        _relo_prev_rot_ = _fgo_info->_local_window
+            ? _fgo_info->_rotToLocal(_relo_ref_rot_) : _relo_ref_rot_;
+
+        for (int j = 0; j < SIZE_POSE; ++j)
+            relo_old_pose_[j] = _fgo_info->_para_pose[node][j];
+        _relo_prev_valid_ = true;
         problem.AddParameterBlock(relo_old_pose_, SIZE_POSE, new PoseLocalParameterization());
-        // Free variable + strong prior anchored at the corrected old-frame pose
-        // (published by the worker after optimizeGraph).
-        problem.AddResidualBlock(
-            ReloPosePrior::Create(
-                Eigen::Vector3d(relo_old_pose_[0], relo_old_pose_[1], relo_old_pose_[2]),
-                Eigen::Quaterniond(relo_old_pose_[6], relo_old_pose_[3],
-                                   relo_old_pose_[4], relo_old_pose_[5]),
-                10.0),
-            nullptr, relo_old_pose_);
 
         ceres::LossFunction* loss = new ceres::CauchyLoss(1.0);
 
-        // Same feature-index traversal as _addResidualBlocks so the correct
-        // para_Feature slot is used for every matched feature.
         int feature_index = -1;
         int added = 0;
         for (auto& it_per_id : map_server)
         {
             auto& feature = it_per_id.second;
-            if (feature.inv_depth < 0) continue;
+            if (feature.initial_flag != 1) continue;
+
             int used_num = feature.observations.size();
             int start_frame = feature.start_frame;
-            if (!(used_num >= 2 && start_frame < _fgo_info->_window_size - 3))
+            if (!(used_num >= 2 && start_frame < _fgo_info->rover_count - 3))
                 continue;
+
             ++feature_index;
             if (feature_index >= 1000) break;
 
-            // is this feature among the loop matches?
             auto relo_it = std::find_if(relo_obs_.begin(), relo_obs_.end(),
                 [&feature](const std::pair<double, Eigen::Vector2d>& m) {
                     return std::fabs(m.first - feature.id) < 0.5; });
@@ -1026,6 +1344,7 @@ namespace hwa_fgo {
             // no matched feature survived in the window; deactivate
             relo_active_ = false;
             relo_obs_.clear();
+            _relo_prev_valid_ = false;
             return;
         }
         std::cout << "[PG] adding " << added
@@ -1035,25 +1354,38 @@ namespace hwa_fgo {
 
     void visprocesser::_addMarginInfo() {
 
-        if (!_fgo_info->time_to_margin()) return;
+		std::cout << "RIC:\n " << ric[0] << std::endl << "TIC: "<< tic[0] << std::endl;
+
+        for (int i = 0; i < NUM_OF_CAM; i++)
+            _fgo_info->addr_shift[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_ex_pose[i])] = _fgo_info->_para_ex_pose[i];
+        if (imgproc->estimate_t)
+        {
+            _fgo_info->addr_shift[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_td[0])] = _fgo_info->_para_td[0];
+        }
+
+        if (_fgo_info->_margin_flag == fgo_info::MARGIN_SECOND_NEW) return;
 
         int first_obs_node = _node_index_copy()[0];
         if (first_obs_node != 0) return;
 
         int feature_index = -1;
         ceres::LossFunction* loss_function;
-        loss_function = new ceres::HuberLoss(2.0);
+        loss_function = new ceres::CauchyLoss(1.0);
 
         for (auto& it_per_id : map_server)
         {
             auto& feature = it_per_id.second;
-            if (feature.inv_depth < 0) continue;
+            if (feature.initial_flag != 1) continue;
+
             int used_num = feature.observations.size();
             int start_frame = feature.start_frame;
-            if (!(used_num >= 2 && start_frame < _fgo_info->_window_size - 3))
+            if (!(used_num >= 2 && start_frame < _fgo_info->rover_count - 3))
                 continue;
             ++feature_index;
             if (feature_index >= 1000) break;
+
+            if(_fgo_info->_para_feature[feature_index][0] < 0)
+				continue;
 
             int node_i = start_frame;
             const auto& node_index = _node_index_copy();
@@ -1102,14 +1434,28 @@ namespace hwa_fgo {
 
                     _fgo_info->marginalization_info->addResidualBlockInfo(residual_block_info);
                 }
-            }
-        }
 
-        for (int i = 0; i < NUM_OF_CAM; i++)
-            _fgo_info->addr_shift[reinterpret_cast<long>(_fgo_info->_para_ex_pose[i])] = _fgo_info->_para_ex_pose[i];
-        if (imgproc->estimate_t)
-        {
-            _fgo_info->addr_shift[reinterpret_cast<long>(_fgo_info->_para_td[0])] = _fgo_info->_para_td[0];
+                if (stereo && !imgproc->estimate_t)
+                {
+                    const Eigen::Vector2d uv_j_right = feature_next_frame.position.tail<2>();
+                    const bool right_obs_valid =
+                        std::isfinite(uv_j_right.x()) && std::isfinite(uv_j_right.y()) &&
+                        (std::fabs(uv_j_right.x()) > 1e-9 || std::fabs(uv_j_right.y()) > 1e-9);
+                    if (right_obs_valid)
+                    {
+                        Triple pts_j_right;
+                        pts_j_right << uv_j_right, 1;
+                        ProjectionRightFactor* f_right = new ProjectionRightFactor(pts_i, pts_j_right);
+
+                        ResidualBlockInfo* residual_block_info = new ResidualBlockInfo(f_right,
+                            loss_function, vector<double*>{_fgo_info->_para_pose[node_i], _fgo_info->_para_pose[node_j],
+                            _fgo_info->_para_ex_pose[0], _fgo_info->_para_ex_pose[1], _fgo_info->_para_feature[feature_index]},
+                            vector<int>{0, 4});
+
+                        _fgo_info->marginalization_info->addResidualBlockInfo(residual_block_info);
+                    }
+                }
+            }
         }
     }
 
@@ -1118,41 +1464,235 @@ namespace hwa_fgo {
         auto& vis_node_index = _node_index();
         if (vis_node_index.size() == 0) return;
 
-        for (auto& it : vis_node_index) {
-            it--;
-        }
-
-        if (vis_node_index[0] < 0) {
-            vis_node_index.erase(vis_node_index.begin());
-        }
-
-        if (vis_node_index.size() == 0) {
-			map_server.clear();
-            return;
-        }
-
-        for (auto it = map_server.begin(); it != map_server.end(); )
+        const int drop = _fgo_info->_margin_drop_index;
+        if (_fgo_info->_margin_flag == fgo_info::MARGIN_SECOND_NEW && drop > 0)
         {
-            auto& feature = it->second;
-            auto& start_frame = feature.start_frame;
-            start_frame--;
-
-            if (start_frame < 0) {
-                start_frame = _node_index()[0];
-                feature.frame_size--;
-                feature.observations.erase(feature.observations.begin());
-
-                if (feature.frame_size > 0) {
-                    feature.start_frame_id = feature.observations.begin()->first;
-                    ++it;
-                }
-                else {
-                    it = map_server.erase(it);
-                }
+            vis_node_index.erase(std::remove(
+                vis_node_index.begin(), vis_node_index.end(), drop),
+                vis_node_index.end());
+            for (auto& node : vis_node_index)
+            {
+                if (node > drop) --node;
             }
-            else {
+
+            if (vis_node_index.empty())
+            {
+                map_server.clear();
+                return;
+            }
+
+            for (auto it = map_server.begin(); it != map_server.end(); )
+            {
+                auto& feature = it->second;
+                const int start_frame = feature.start_frame;
+                if (start_frame > drop)
+                {
+                    feature.start_frame = start_frame - 1;
+                    ++it;
+                    continue;
+                }
+
+                const int pos = drop - start_frame;
+                if (pos >= static_cast<int>(feature.observations.size()))
+                {
+                    ++it;
+                    continue;
+                }
+
+                auto obs_it = feature.observations.begin();
+                std::advance(obs_it, pos);
+                const bool is_anchor = pos == 0;
+                if (is_anchor && feature.inv_depth > 0)
+                {
+                    const double old_inv_depth = feature.inv_depth;
+                    Triple pc0;
+                    pc0 << obs_it->second.position.head(2), 1;
+                    Triple pw = _fgo_info->_leave_R *
+                        (ric[0] * (pc0 / old_inv_depth) + tic[0]) +
+                        _fgo_info->_leave_T;
+                    Triple pc1 = ric[0].transpose() *
+                        (_fgo_info->_Rs[drop].transpose() *
+                         (pw - _fgo_info->_Ps[drop]) - tic[0]);
+                    const double z = pc1.z();
+                    if (z > 0.1) feature.inv_depth = 1.0 / z;
+                    else
+                    {
+                        feature.inv_depth = -1.0;
+                        feature.solver_flag = 0;
+                    }
+                }
+
+                feature.observations.erase(obs_it);
+                feature.frame_size = static_cast<int>(feature.observations.size());
+                if (feature.observations.empty())
+                {
+                    it = map_server.erase(it);
+                    continue;
+                }
+
+                if (is_anchor)
+                {
+                    feature.start_frame = drop;
+                    feature.start_frame_id = feature.observations.begin()->first;
+                }
                 ++it;
             }
         }
+
+        else {
+       
+            for (auto& it : vis_node_index) {
+                it--;
+            }
+
+            if (vis_node_index[0] < 0) {
+                vis_node_index.erase(vis_node_index.begin());
+
+                if (!all_image_frame.empty())
+                {
+                    auto image_end = all_image_frame.upper_bound(_fgo_info->_leave_t + 1e-9);
+                    all_image_frame.erase(all_image_frame.begin(), image_end);
+                }
+
+                while (_fgo_info->_imu_history.size() > 1 && std::next(_fgo_info->_imu_history.begin())->first < _fgo_info->_leave_t)
+                {
+                    _fgo_info->_imu_history.erase(_fgo_info->_imu_history.begin());
+                }
+            }
+
+            if (vis_node_index.size() == 0) {
+                map_server.clear();
+                return;
+            }
+
+            for (auto it = map_server.begin(); it != map_server.end(); )
+            {
+                auto& feature = it->second;
+                auto& start_frame = feature.start_frame;
+                start_frame--;
+
+                if (start_frame < 0) {
+                    feature.frame_size--;
+
+                    if (feature.observations.empty()) { it = map_server.erase(it); continue; }
+                    auto obs_begin = *feature.observations.begin();
+                    feature.observations.erase(feature.observations.begin());
+
+                    if (feature.frame_size > 0) {
+                        start_frame = _node_index()[0];
+                        feature.start_frame_id = feature.observations.begin()->first;
+
+                        const double old_inv_depth = feature.inv_depth;
+                        if (old_inv_depth > 0) {
+                            Triple pc0;  pc0 << obs_begin.second.position.head(2), 1;
+                            Triple pw = _fgo_info->_leave_R * (ric[0] * (pc0 / old_inv_depth) + tic[0]) + _fgo_info->_leave_T;
+                            Triple pc1 = ric[0].transpose() * (_fgo_info->_Rs[start_frame].transpose() * (pw - _fgo_info->_Ps[start_frame]) - tic[0]);
+                            const double z = pc1.z();
+                            if (z > 0.1) feature.inv_depth = 1.0 / z;
+                            else { feature.inv_depth = -1.0; feature.solver_flag = 0; }
+                        }
+                        else {
+                            feature.inv_depth = -1.0; feature.solver_flag = 0;
+                        }
+                        ++it;
+                    }
+                    else {
+                        it = map_server.erase(it);
+                    }
+                }
+                else {
+                    ++it;
+                }
+            }
+        
+        }
+
+         removeFailures();
     }
+
+    void visprocesser::_fgo_double_to_vector() {
+        int feature_index = -1;
+        for (auto& it_per_id : map_server)
+        {
+            auto& feature = it_per_id.second;
+            if (feature.initial_flag != 1) continue;
+
+            int used_num = feature.observations.size();
+            int start_frame = feature.start_frame;
+            if (!(used_num >= 2 && start_frame < _fgo_info->rover_count - 3))
+                continue;
+
+            feature_index++;
+            if (feature_index >= 1000) break;
+
+            feature.solver_flag = 1;
+            feature.inv_depth = _fgo_info->_para_feature[feature_index][0];
+            if (feature.inv_depth < 0) {
+                feature.solver_flag = 2;
+            }
+        }
+        tic[0].x() = _fgo_info->_para_ex_pose[0][0];
+        tic[0].y() = _fgo_info->_para_ex_pose[0][1];
+        tic[0].z() = _fgo_info->_para_ex_pose[0][2];
+        Eigen::Quaterniond q;
+        q.x() = _fgo_info->_para_ex_pose[0][3];
+        q.y() = _fgo_info->_para_ex_pose[0][4];
+        q.z() = _fgo_info->_para_ex_pose[0][5];
+        q.w() = _fgo_info->_para_ex_pose[0][6];
+        ric[0] = SO3(q);
+
+        if (NUM_OF_CAM > 1)
+        {
+            tic[1].x() = _fgo_info->_para_ex_pose[1][0];
+            tic[1].y() = _fgo_info->_para_ex_pose[1][1];
+            tic[1].z() = _fgo_info->_para_ex_pose[1][2];
+            Eigen::Quaterniond q1;
+            q1.x() = _fgo_info->_para_ex_pose[1][3];
+            q1.y() = _fgo_info->_para_ex_pose[1][4];
+            q1.z() = _fgo_info->_para_ex_pose[1][5];
+            q1.w() = _fgo_info->_para_ex_pose[1][6];
+            ric[1] = SO3(q1);
+        }
+
+        imgproc->dt_cam0_imu = _fgo_info->_para_td[0][0];
+    };
+    void visprocesser::_fgo_vector_to_double() {
+        int feature_index = -1;
+        for (auto& it_per_id : map_server)
+        {
+            auto& feature = it_per_id.second;
+            if (feature.initial_flag != 1) continue;
+
+            int used_num = feature.observations.size();
+            int start_frame = feature.start_frame;
+            if (!(used_num >= 2 && start_frame < _fgo_info->rover_count - 3))
+                continue;
+
+            feature_index++;
+            if (feature_index >= 1000) break;
+            _fgo_info->_para_feature[feature_index][0] = feature.inv_depth;
+        }
+        _fgo_info->_para_ex_pose[0][0] = tic[0].x();
+        _fgo_info->_para_ex_pose[0][1] = tic[0].y();
+        _fgo_info->_para_ex_pose[0][2] = tic[0].z();
+        Eigen::Quaterniond q(ric[0].matrix());
+        _fgo_info->_para_ex_pose[0][3] = q.x();
+        _fgo_info->_para_ex_pose[0][4] = q.y();
+        _fgo_info->_para_ex_pose[0][5] = q.z();
+        _fgo_info->_para_ex_pose[0][6] = q.w();
+
+        if (NUM_OF_CAM > 1)
+        {
+            _fgo_info->_para_ex_pose[1][0] = tic[1].x();
+            _fgo_info->_para_ex_pose[1][1] = tic[1].y();
+            _fgo_info->_para_ex_pose[1][2] = tic[1].z();
+            Eigen::Quaterniond q1(ric[1].matrix());
+            _fgo_info->_para_ex_pose[1][3] = q1.x();
+            _fgo_info->_para_ex_pose[1][4] = q1.y();
+            _fgo_info->_para_ex_pose[1][5] = q1.z();
+            _fgo_info->_para_ex_pose[1][6] = q1.w();
+        }
+
+        _fgo_info->_para_td[0][0] = imgproc->dt_cam0_imu;
+    };
 }

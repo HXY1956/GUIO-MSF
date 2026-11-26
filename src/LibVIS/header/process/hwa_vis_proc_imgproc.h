@@ -1,8 +1,10 @@
 #ifndef hwa_vis_proc_imgproc_h
 #define hwa_vis_proc_imgproc_h
 #include "hwa_base_eigendef.h"
+#ifdef VIS_WITH_CUDA
 #include <opencv2/core/cuda.hpp>
 #include <cuda_runtime.h>
+#endif
 #include "hwa_base_string.h"
 #include "hwa_set_base.h"
 #include "hwa_set_vis.h"
@@ -50,6 +52,21 @@ namespace hwa_vis {
             const std::vector<Detection>& dyna_box,
             std::vector<unsigned char>& inliers);
         void dyna_detect(const cv::Mat& img);
+
+        std::vector<cv::Point2f> distortPoints(
+            const std::vector<cv::Point2f>& pts_in,
+            const cv::Vec4d& intrinsics,
+            const std::string& distortion_model,
+            const cv::Vec4d& distortion_coeffs);
+
+        void undistortPoints(
+            const std::vector<cv::Point2f>& pts_in,
+            const cv::Vec4d& intrinsics,
+            const std::string& distortion_model,
+            const cv::Vec4d& distortion_coeffs,
+            std::vector<cv::Point2f>& pts_out,
+            const cv::Matx33d& rectification_matrix = cv::Matx33d::eye(),
+            const cv::Vec4d& new_intrinsics = cv::Vec4d(1, 1, 0, 0));
 
     public:
         std::unordered_set<int> dynamic_classes;
@@ -141,6 +158,13 @@ namespace hwa_vis {
         std::deque<std::pair<Matrix, Triple>> _pose_history;    ///< TODO
         int _pose_history_max_size = 0;                                    ///< TODO
         std::vector<Triple> _stereo_pointcloud;                        ///< TODO
+
+        std::string _cam0_distortion_model;
+        cv::Vec4d _cam0_intrinsics;
+        cv::Vec4d _cam0_distortion_coeffs;
+
+        cv::Matx33d _R_cam0_imu;                 ///< rotation from camera to IMU
+        cv::Vec3d _t_cam0_imu;                   ///< translation from camera to IMU
     };
 
     template <typename MatType>
@@ -160,10 +184,12 @@ namespace hwa_vis {
             {
                 frame = out_img->clone();
             }
+#ifdef VIS_WITH_CUDA
             else if constexpr (std::is_same_v<MatType, cv::cuda::GpuMat>)
             {
                 out_img->download(frame);
             }
+#endif
             return frame;
         }
 

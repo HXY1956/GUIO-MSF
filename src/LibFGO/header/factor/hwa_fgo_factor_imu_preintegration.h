@@ -141,17 +141,15 @@ namespace hwa_fgo
 				Pj, Qj, Vj, Baj, Bgj);
 			
 			Eigen::Matrix<double, 15, 15> sqrt_info = Eigen::LLT<Eigen::Matrix<double, 15, 15>>(pre_integration->covariance.inverse()).matrixL().transpose();
-			//sqrt_info.setIdentity();
-			// 
-			
-			Eigen::IOFormat fmt(
-				14,                  // precision 小数位数
-				0,                  // 不对齐
-				", ",               // 列之间分隔
-				"\n",               // 行之间换行
-				"[",                // 开始符号
-				"]"                 // 结束符号
-			);
+		
+			//Eigen::IOFormat fmt(
+			//	14,                  // precision 小数位数
+			//	0,                  // 不对齐
+			//	", ",               // 列之间分隔
+			//	"\n",               // 行之间换行
+			//	"[",                // 开始符号
+			//	"]"                 // 结束符号
+			//);
 
 
 			//std::cout << "========== IMU Residual ==========" << std::endl;
@@ -190,9 +188,7 @@ namespace hwa_fgo
 
 				if (pre_integration->jacobian.maxCoeff() > 1e8 || pre_integration->jacobian.minCoeff() < -1e8)
 				{
-					//ROS_WARN("numerical unstable in preintegration");
-					//std::cout << pre_integration->jacobian << std::endl;
-	///                ROS_BREAK();
+					std::cout << "numerical unstable in preintegration" << std::endl;
 				}
 
 				if (jacobians[0])

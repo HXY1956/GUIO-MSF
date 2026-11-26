@@ -29,7 +29,6 @@ namespace hwa_fgo {
 		void time_update_flex(double kfts, int fback, double inflation);
 		void set_Ft();
 		void set_ins_out();
-		void init_par();
 		bool align_coarse();
 		bool align_pva(const Triple& pos);
 		bool align_vva(const Triple& vel);
@@ -57,6 +56,9 @@ namespace hwa_fgo {
 		void slide_window() override {
 			baseprocesser::slide_window();
 		};
+		/// One-shot warning when a node interval exceeds the old 5 s cut-off:
+		/// the IMU factor is now kept for those pairs (see _addResidualBlocks).
+		bool _long_imu_warned = false;
 		MOTION_TYPE motion_state();
 		MEAS_TYPE meas_state();
 		void UpdateViewer();
@@ -69,6 +71,19 @@ namespace hwa_fgo {
 		// Append a decimated lidar global-map cloud (ECEF) to the incremental
 		// cloud preview of the GLFW viewer.
 		void UpdateLidarMapView(const std::vector<Triple>& ecef_points);
+		// Same, but REPLACES the cloud already in the viewer.  Used after a
+		// pose-graph correction, because the viewer's points were appended at
+		// the poses that were valid at that time and would otherwise stay put.
+		void ReplaceLidarMapView(const std::vector<Triple>& ecef_points);
+		// Append/refresh the visual 3D feature map (VINS landmarks, ECEF) in the
+		// GLFW preview.  The viewer keys the points by feature id, so re-sending
+		// a feature that is already displayed MOVES it instead of adding a
+		// duplicate (see visprocesser::collectVisualFeatureMap).
+		void UpdateVisualFeatureMapView(const std::vector<std::pair<double, Eigen::Vector3d>>& ecef_points);
+		// Same, but drops the whole landmark map first: used when the pose graph
+		// re-optimized the history, so the stored landmark positions have to be
+		// replaced by their corrected copies.
+		void ReplaceVisualFeatureMapView(const std::vector<std::pair<double, Eigen::Vector3d>>& ecef_points);
 		// Resolved path of the per-second INS (.ins) trajectory output file
 		// (used to derive the pose-graph result file name).
 		std::string output_ins_path() const;

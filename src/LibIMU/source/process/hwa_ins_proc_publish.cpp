@@ -31,6 +31,7 @@ void hwa_ins::ins_publish::UpdateNewState(const ImuState& imu_state)
             }
         }
         _flushPendingLidarMap();
+        _flushPendingVisualFeatureMap();
         viewer->SetFrames(std::vector<std::pair<SO3, Triple>>(0));
         std::vector<std::pair<SO3, Triple>> frames;
         Triple Position;
@@ -69,6 +70,7 @@ void hwa_ins::ins_publish::UpdateNewState(const ImuState &imu_state, const CamSt
             _init_campos = init_campos;
         }
 
+        _flushPendingVisualFeatureMap();
         viewer->SetFrames(std::vector<std::pair<SO3, Triple>>(0));
         std::vector<std::pair<SO3, Triple>> frames;
         Triple Position;
@@ -290,6 +292,17 @@ void hwa_ins::ins_publish::UpdateLidarMapCloud(const std::vector<Triple> &ecef_p
     viewer->AddLidarMapCloud(local);
 }
 
+void hwa_ins::ins_publish::ClearLidarMapCloud()
+{
+    if (viewer == nullptr)
+        return;
+
+    // Points that are still waiting for the local ENU frame have to go as well,
+    // otherwise the next flush would append the stale cloud on top of the new one.
+    _pending_lidar_map.clear();
+    viewer->ClearLidarMap();
+}
+
 void hwa_ins::ins_publish::_flushPendingLidarMap()
 {
     if (viewer == nullptr || firstFlag_imu || _pending_lidar_map.empty())
@@ -301,4 +314,51 @@ void hwa_ins::ins_publish::_flushPendingLidarMap()
         local.push_back(R_e_n * (p - _init_imupos));
     _pending_lidar_map.clear();
     viewer->AddLidarMapCloud(local);
+}
+
+void hwa_ins::ins_publish::UpdateVisualFeatureMap(
+    const std::vector<std::pair<double, Eigen::Vector3d>> &ecef_points)
+{
+    if (viewer == nullptr || ecef_points.empty())
+        return;
+
+    // Same frame handling as the lidar map preview: the viewer works in the
+    // local ENU frame anchored at the first IMU position, so before that frame
+    // exists the points are buffered and flushed by the next UpdateNewState().
+    if (firstFlag_imu)
+    {
+        _pending_vis_feat_map.insert(_pending_vis_feat_map.end(),
+                                     ecef_points.begin(), ecef_points.end());
+        return;
+    }
+
+    std::vector<std::pair<double, Eigen::Vector3d>> local;
+    local.reserve(ecef_points.size());
+    for (const auto &p : ecef_points)
+        local.push_back(std::make_pair(p.first, Eigen::Vector3d(R_e_n * (p.second - _init_imupos))));
+    viewer->UpdateVisualFeatureMap(local);
+}
+
+void hwa_ins::ins_publish::ClearVisualFeatureMap()
+{
+    if (viewer == nullptr)
+        return;
+
+    // Points that are still waiting for the local ENU frame have to go as well,
+    // otherwise the next flush would re-add the stale map on top of the new one.
+    _pending_vis_feat_map.clear();
+    viewer->ClearVisualFeatureMap();
+}
+
+void hwa_ins::ins_publish::_flushPendingVisualFeatureMap()
+{
+    if (viewer == nullptr || firstFlag_imu || _pending_vis_feat_map.empty())
+        return;
+
+    std::vector<std::pair<double, Eigen::Vector3d>> local;
+    local.reserve(_pending_vis_feat_map.size());
+    for (const auto &p : _pending_vis_feat_map)
+        local.push_back(std::make_pair(p.first, Eigen::Vector3d(R_e_n * (p.second - _init_imupos))));
+    _pending_vis_feat_map.clear();
+    viewer->UpdateVisualFeatureMap(local);
 }

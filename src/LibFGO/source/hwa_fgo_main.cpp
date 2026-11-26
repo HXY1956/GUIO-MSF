@@ -323,6 +323,10 @@ int main(int argc, char** argv)
         i++;
     }
 
+    // Workers retain raw pointers into data and its sensor containers.
+    // Destroy all clients before releasing the data they still reference.
+    vgipn.clear();
+
     for (size_t i = 0; i < base_io_obj.size(); ++i) { delete base_io_obj[i]; }; base_io_obj.clear();
     for (size_t i = 0; i < base_coder_obj.size(); ++i) { delete base_coder_obj[i]; }; base_coder_obj.clear();
 
@@ -348,6 +352,6 @@ int main(int argc, char** argv)
     auto duration = duration_cast<microseconds>(tic_end - tic_start);
     cout << "Spent" << double(duration.count()) * microseconds::period::num / microseconds::period::den << " seconds." << endl;
 
-    return 1;
+    return 0;
 }
 

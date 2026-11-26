@@ -10,7 +10,13 @@ namespace hwa_qt {
         TimeCostDebugOutFile.open("TimeCostCamUpdate.txt", std::ios::out | std::ios::trunc);
         vis_interval = dynamic_cast<hwa_set::set_proc*>(gset)->visinterval();
         vis_size = dynamic_cast<hwa_set::set_vis*>(gset)->max_cam_state_size();
+#ifdef VIS_WITH_CUDA
         CamAttr = std::make_shared<hwa_vis::vis_imgproc<cv::cuda::GpuMat>>(gset, cam_group_id);
+#else
+        // Built without the CUDA front-end: this instance only carries the
+        // camera attributes, so the CPU element type is the right one.
+        CamAttr = std::make_shared<hwa_vis::vis_imgproc<cv::Mat>>(gset, cam_group_id);
+#endif
         emit SharedCamAttr(CamAttr, ID);
         static_threshold = dynamic_cast<hwa_set::set_vis*>(gset)->static_threshold();
         translation_threshold[ID] = dynamic_cast<hwa_set::set_vis*>(gset)->translation_threshold();

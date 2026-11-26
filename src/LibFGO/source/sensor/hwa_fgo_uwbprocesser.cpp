@@ -188,7 +188,7 @@ namespace hwa_fgo{
         case hwa_uwb::UWB_WEIGHT::SNR:
         {
             double w = pow(10.0, -node.SNR / 10.0);
-            w = std::max(1.0, std::min(w, 1e4));
+            // w = std::max(1.0, std::min(w, 1e4));
             sigma = meas_range_std * sqrt(w);
             break;
         }
@@ -725,9 +725,10 @@ namespace hwa_fgo{
 
     int uwbprocesser::ProcessOneEpoch()
     {
+        const int old_count = _fgo_info->rover_count;
         _set_frame_pose();
         int added = alignKeyframeUwb(dTime(), _node_index_copy().back());
-        if (added == 0)
+        if (added == 0 && _fgo_info->rover_count > old_count)
             _delete_frame_pose();
         return added;
     }
@@ -757,8 +758,12 @@ namespace hwa_fgo{
                 _fgo_info->_para_speed_bias[obs.node][1],
                 _fgo_info->_para_speed_bias[obs.node][2]);
 
+            // The anchor is an ECEF measurement, the pose below is the local
+            // window pose (see _local_window in hwa_fgo_baseprocesser.h).
+            const Triple anchor_local = _fgo_info->_local_window
+                ? _fgo_info->_toLocal(obs.anchor_ecef) : obs.anchor_ecef;
             UwbRangeFactor* factor = new UwbRangeFactor(
-                obs.anchor_ecef, _vel, obs.range, lever, obs.dt, 1.0 / obs.sigma);
+                anchor_local, _vel, obs.range, lever, obs.dt, 1.0 / obs.sigma);
             problem.AddResidualBlock(factor, loss_function,
                 _fgo_info->_para_pose[obs.node]);
         }
@@ -786,9 +791,11 @@ namespace hwa_fgo{
         if (!_fgo_info->time_to_margin())
             return;
 
+        const int drop = _fgo_info->_margin_flag == fgo_info::MARGIN_SECOND_NEW
+            ? _fgo_info->_margin_drop_index : 0;
         for (const auto& obs : uwb_factor_obs_)
         {
-            if (obs.node != 0)
+            if (obs.node != drop)
                 continue;
 
 
@@ -796,12 +803,16 @@ namespace hwa_fgo{
                 _fgo_info->_para_speed_bias[obs.node][1],
                 _fgo_info->_para_speed_bias[obs.node][2]);
 
+            // The anchor is an ECEF measurement, the pose below is the local
+            // window pose (see _local_window in hwa_fgo_baseprocesser.h).
+            const Triple anchor_local = _fgo_info->_local_window
+                ? _fgo_info->_toLocal(obs.anchor_ecef) : obs.anchor_ecef;
             UwbRangeFactor* factor = new UwbRangeFactor(
-                obs.anchor_ecef, _vel, obs.range, lever, obs.dt, 1.0 / obs.sigma);
+                anchor_local, _vel, obs.range, lever, obs.dt, 1.0 / obs.sigma);
             ResidualBlockInfo* residual_block_info = new ResidualBlockInfo(
                 factor,
                 new ceres::CauchyLoss(1.0),
-                std::vector<double*>{_fgo_info->_para_pose[0]},
+                std::vector<double*>{_fgo_info->_para_pose[drop]},
                 std::vector<int>{0});
             _fgo_info->marginalization_info->addResidualBlockInfo(residual_block_info);
         }
@@ -812,13 +823,22 @@ namespace hwa_fgo{
         if (uwb_factor_obs_.empty())
             return;
 
+        const bool second_new =
+            _fgo_info->_margin_flag == fgo_info::MARGIN_SECOND_NEW;
+        const int drop = second_new ? _fgo_info->_margin_drop_index : 0;
+        const int last = drop + 1;
         for (auto& obs : uwb_factor_obs_)
-            obs.node--;
+        {
+            if (obs.node < drop) continue;
+            if (obs.node == last) obs.node = drop;
+            else if (!second_new) --obs.node;
+            else obs.node = -1;
+        }
 
-            uwb_factor_obs_.erase(
-                std::remove_if(uwb_factor_obs_.begin(), uwb_factor_obs_.end(),
-                               [](const UwbFactorObs& obs) { return obs.node < 0; }),
-                uwb_factor_obs_.end());
+        uwb_factor_obs_.erase(
+            std::remove_if(uwb_factor_obs_.begin(), uwb_factor_obs_.end(),
+                           [](const UwbFactorObs& obs) { return obs.node < 0; }),
+            uwb_factor_obs_.end());
     }
 
     int uwbprocesser::uwbPosteriorScreening()
@@ -837,11 +857,13 @@ namespace hwa_fgo{
             if (obs.node < 0 || obs.node >= _fgo_info->rover_count)
                 continue;
 
-            const Eigen::Vector3d Pk = Eigen::Vector3d(_fgo_info->_para_pose[i][0], _fgo_info->_para_pose[i][1], _fgo_info->_para_pose[i][2]);
-            const Eigen::Vector3d Vk = Eigen::Vector3d(_fgo_info->_para_speed_bias[i][0], _fgo_info->_para_speed_bias[i][1], _fgo_info->_para_speed_bias[i][2]);
-            const Eigen::Matrix3d Rk = Eigen::Quaterniond(_fgo_info->_para_pose[i][6], _fgo_info->_para_pose[i][3], _fgo_info->_para_pose[i][4], _fgo_info->_para_pose[i][5]).normalized().toRotationMatrix();
+            const Eigen::Vector3d Pk = Eigen::Vector3d(_fgo_info->_para_pose[obs.node][0], _fgo_info->_para_pose[obs.node][1], _fgo_info->_para_pose[obs.node][2]);
+            const Eigen::Vector3d Vk = Eigen::Vector3d(_fgo_info->_para_speed_bias[obs.node][0], _fgo_info->_para_speed_bias[obs.node][1], _fgo_info->_para_speed_bias[obs.node][2]);
+            const Eigen::Matrix3d Rk = Eigen::Quaterniond(_fgo_info->_para_pose[obs.node][6], _fgo_info->_para_pose[obs.node][3], _fgo_info->_para_pose[obs.node][4], _fgo_info->_para_pose[obs.node][5]).normalized().toRotationMatrix();
+            const Eigen::Vector3d anchor_local = _fgo_info->_local_window
+                ? Eigen::Vector3d(_fgo_info->_toLocal(obs.anchor_ecef)) : obs.anchor_ecef;
             const Eigen::Vector3d tag = Pk + Vk * obs.dt + Rk * lever;
-            const double pred = (tag - obs.anchor_ecef).norm();
+            const double pred = (tag - anchor_local).norm();
             const double norm_res = fabs(pred - obs.range) / obs.sigma;
 
             if (norm_res >= 3.0 * obs.sigma)

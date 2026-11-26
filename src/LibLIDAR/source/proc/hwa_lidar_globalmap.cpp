@@ -6,9 +6,13 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <sstream>
+#include <type_traits>
 
 #include <pcl/common/transforms.h>
 #include <pcl/filters/voxel_grid.h>
@@ -66,6 +70,92 @@ namespace hwa_lidar
                                  static_cast<uint32_t>(j);
             return static_cast<long long>(key);
         }
+
+        /// Voxel-merge a cloud, averaging position plus the per-point scalar of
+        /// the cell (rgb for the coloured map, intensity for the raw one).
+        ///
+        /// Hand-written on purpose: pcl::VoxelGrid either drops the extra field
+        /// (downsample_all_data = false, which produced a completely colourless
+        /// map) or averages it as an integer (garbage colours).  The key packs
+        /// 21 bits per axis = +/-1e6 voxels (>150 km at 0.15 m leaf), far beyond
+        /// the extent of the anchored local frame.
+        template <typename PointT>
+        inline void voxelMergeCloud(const pcl::PointCloud<PointT>& in, double leaf,
+                                    pcl::PointCloud<PointT>& out)
+        {
+            struct voxel_acc
+            {
+                double x = 0.0, y = 0.0, z = 0.0;
+                double s0 = 0.0, s1 = 0.0, s2 = 0.0;   // rgb, or intensity in s0
+                int n = 0;
+            };
+
+            std::map<uint64_t, voxel_acc> voxel;   // ordered => reproducible
+            const double inv = 1.0 / leaf;
+            for (const PointT& p : in.points)
+            {
+                const int64_t i = static_cast<int64_t>(std::floor(p.x * inv));
+                const int64_t j = static_cast<int64_t>(std::floor(p.y * inv));
+                const int64_t k = static_cast<int64_t>(std::floor(p.z * inv));
+                const uint64_t key = (static_cast<uint64_t>(i & 0x1FFFFF) << 42) |
+                                     (static_cast<uint64_t>(j & 0x1FFFFF) << 21) |
+                                     static_cast<uint64_t>(k & 0x1FFFFF);
+                voxel_acc& a = voxel[key];
+                a.x += p.x; a.y += p.y; a.z += p.z;
+                if constexpr (std::is_same<PointT, pcl::PointXYZRGB>::value)
+                {
+                    a.s0 += p.r; a.s1 += p.g; a.s2 += p.b;
+                }
+                else
+                {
+                    a.s0 += p.intensity;
+                }
+                a.n++;
+            }
+
+            out.clear();
+            out.reserve(voxel.size());
+            for (const auto& kv : voxel)
+            {
+                const voxel_acc& a = kv.second;
+                PointT q;
+                q.x = static_cast<float>(a.x / a.n);
+                q.y = static_cast<float>(a.y / a.n);
+                q.z = static_cast<float>(a.z / a.n);
+                if constexpr (std::is_same<PointT, pcl::PointXYZRGB>::value)
+                {
+                    q.r = static_cast<uint8_t>(std::lround(a.s0 / a.n));
+                    q.g = static_cast<uint8_t>(std::lround(a.s1 / a.n));
+                    q.b = static_cast<uint8_t>(std::lround(a.s2 / a.n));
+                }
+                else
+                {
+                    q.intensity = static_cast<float>(a.s0 / a.n);
+                }
+                out.push_back(q);
+            }
+        }
+
+        /// extents of a cloud, used for the save diagnostics
+        template <typename PointT>
+        inline void cloudExtent(const pcl::PointCloud<PointT>& c,
+                                double& xlo, double& ylo, double& zlo,
+                                double& xhi, double& yhi, double& zhi)
+        {
+            xlo = ylo = zlo = 0.0;
+            xhi = yhi = zhi = 0.0;
+            if (c.empty())
+                return;
+            xlo = xhi = c.points[0].x;
+            ylo = yhi = c.points[0].y;
+            zlo = zhi = c.points[0].z;
+            for (const PointT& q : c.points)
+            {
+                xlo = std::min<double>(xlo, q.x); xhi = std::max<double>(xhi, q.x);
+                ylo = std::min<double>(ylo, q.y); yhi = std::max<double>(yhi, q.y);
+                zlo = std::min<double>(zlo, q.z); zhi = std::max<double>(zhi, q.z);
+            }
+        }
     }  // namespace
 
     MAP_COLOR_MODE str2mapcolor(const std::string& s)
@@ -75,6 +165,10 @@ namespace hwa_lidar
         if (t == "INTENSITY") return MAP_COLOR_INTENSITY;
         if (t == "NORMAL")    return MAP_COLOR_NORMAL;
         if (t == "SEQUENCE")  return MAP_COLOR_SEQUENCE;
+        // "none"/"off"/"raw": write XYZI and let the viewer colour the map
+        // (CloudCompare scalar field) - this is what LIO-SAM's export does.
+        if (t == "NONE" || t == "OFF" || t == "RAW" || t == "NOCOLOR")
+            return MAP_COLOR_NONE;
         return MAP_COLOR_HEIGHT;
     }
 
@@ -85,8 +179,17 @@ namespace hwa_lidar
         case MAP_COLOR_INTENSITY: return "intensity";
         case MAP_COLOR_NORMAL:    return "normal";
         case MAP_COLOR_SEQUENCE:  return "sequence";
+        case MAP_COLOR_NONE:      return "none";
         default:                  return "height";
         }
+    }
+
+    bool str2mapframe_enu(const std::string& s)
+    {
+        string t = s;
+        transform(t.begin(), t.end(), t.begin(), ::toupper);
+        // Anything that is not ENU keeps the historical anchored-ECEF frame.
+        return (t == "ENU" || t == "ZUP" || t == "Z_UP");
     }
 
     void lidar_global_map::reset()
@@ -95,6 +198,7 @@ namespace hwa_lidar
         _stored_points = 0;
         _corrected = false;
         _budget_warned = false;
+        _anchor_set = false;      // the next keyframe re-anchors the frame
     }
 
     size_t lidar_global_map::storedPointCount() const
@@ -122,6 +226,11 @@ namespace hwa_lidar
 
         KeyFrame kf;
         kf.time = time;
+        if (!_anchor_set)
+        {
+            _anchor = t_wl;
+            _anchor_set = true;
+        }
         // Keep the raw (sliding-window) pose so a later pose-graph
         // re-optimization can re-derive the corrected pose from it, and store
         // the entry directly in the corrected frame with the correction that
@@ -153,6 +262,9 @@ namespace hwa_lidar
             vg.setLeafSize(static_cast<float>(cfg_.store_leaf),
                            static_cast<float>(cfg_.store_leaf),
                            static_cast<float>(cfg_.store_leaf));
+            // PCL's VoxelGrid discards the non-xyz fields unless this is set,
+            // which silently zeroed the intensity of every stored point.
+            vg.setDownsampleAllData(true);
             vg.filter(*filtered);
             kf.cloud.swap(filtered);
         }
@@ -354,9 +466,19 @@ namespace hwa_lidar
             rainbowColor(v, r, g, b);
 
             pcl::PointXYZRGB q;
-            q.x = static_cast<float>(pw.x());
-            q.y = static_cast<float>(pw.y());
-            q.z = static_cast<float>(pw.z());
+            // File coordinates, relative to the map anchor.  The float cast must
+            // happen *after* the offset, otherwise the 6.4e6 m ECEF magnitude is
+            // rounded to a 0.5 m lattice before it can be subtracted.
+            //   output_enu == false -> ECEF axes (anchored)
+            //   output_enu == true  -> local ENU (X east, Y north, Z up)
+            Eigen::Vector3d rel;
+            if (cfg_.output_enu)
+                rel = C_e_enu.transpose() * (pw - p0);
+            else
+                rel = pw - _anchor;
+            q.x = static_cast<float>(rel.x());
+            q.y = static_cast<float>(rel.y());
+            q.z = static_cast<float>(rel.z());
             q.r = r; q.g = g; q.b = b;
             out->push_back(q);
         }
@@ -374,7 +496,11 @@ namespace hwa_lidar
         // to ~0.19 deg (max at 45 deg latitude), which tilts a "height" measured
         // along it by ~3 m per km of north-south extent.  Cart2Geod supplies the
         // geodetic latitude/longitude that define the normal.
-        const Eigen::Vector3d p0 = _kfs.front().t;
+        // Frame origin: the anchor of the first stored keyframe.  It is frozen
+        // at insertion, while _kfs.front().t moves when the pose graph corrects
+        // that keyframe - so the anchor is the stable origin (and it is what the
+        // PCD header reports).
+        const Eigen::Vector3d p0 = _anchor_set ? _anchor : _kfs.front().t;
         const Eigen::Matrix3d C = hwa_base::Cen(hwa_base::Cart2Geod(p0, false));
 
         // Ground reference: a coarse grid over the local ENU plane, each cell
@@ -443,16 +569,76 @@ namespace hwa_lidar
         // output leaf finer than that is a no-op.  Taking the coarser of the
         // two keeps the parameter meaningful (and it is the pass that merges
         // the overlapping regions of neighbouring keyframes).
+        //
+        // The merge is done by hand (see voxelMergeCloud): the geometry and the
+        // three colour channels are averaged separately.
         const double out_leaf = std::max(cfg_.output_leaf, cfg_.store_leaf);
         if (downsample && out_leaf > 1e-6)
         {
             CloudRGBPtr filtered(new CloudRGBType());
-            pcl::VoxelGrid<pcl::PointXYZRGB> vg;
-            vg.setInputCloud(merged);
-            vg.setLeafSize(static_cast<float>(out_leaf),
-                           static_cast<float>(out_leaf),
-                           static_cast<float>(out_leaf));
-            vg.filter(*filtered);
+            voxelMergeCloud(*merged, out_leaf, *filtered);
+            merged.swap(filtered);
+        }
+
+        merged->width = static_cast<uint32_t>(merged->size());
+        merged->height = 1;
+        merged->is_dense = false;
+        return merged;
+    }
+
+    CloudPtr lidar_global_map::buildGlobalCloudRaw(bool downsample) const
+    {
+        CloudPtr merged(new CloudType());
+        if (_kfs.empty())
+            return merged;
+
+        // Same local frame as the coloured map: the anchor of the first stored
+        // keyframe is subtracted *before* the float cast, so the file keeps a
+        // ~1e-5 m resolution instead of the ~0.5 m a float32 has at ECEF
+        // magnitudes.  The anchor goes into the PCD header, i.e.
+        // ECEF = file_point + anchor stays recoverable.
+        const Eigen::Vector3d anchor = _anchor_set ? _anchor : _kfs.front().t;
+        // ENU basis of the output frame (only needed when output_enu is on):
+        // C maps ENU -> ECEF, so C.transpose() maps ECEF -> local east/north/up.
+        const Eigen::Matrix3d C =
+            cfg_.output_enu ? hwa_base::Cen(hwa_base::Cart2Geod(anchor, false))
+                            : Eigen::Matrix3d::Identity();
+
+        size_t total = 0;
+        for (const KeyFrame& kf : _kfs)
+            total += kf.cloud ? kf.cloud->size() : 0;
+        if (total == 0)
+            return merged;
+
+        // Every keyframe is transformed by its CURRENT pose, so a pose-graph
+        // correction moves the whole map (same as the coloured variant).
+        merged->reserve(total);
+        for (const KeyFrame& kf : _kfs)
+        {
+            if (!kf.cloud)
+                continue;
+            const Eigen::Matrix3d R = kf.R;
+            const Eigen::Vector3d t = kf.t;
+            for (const PointType& p : kf.cloud->points)
+            {
+                const Eigen::Vector3d pw = R * Eigen::Vector3d(p.x, p.y, p.z) + t;
+                PointType q;
+                const Eigen::Vector3d rel =
+                    cfg_.output_enu ? Eigen::Vector3d(C.transpose() * (pw - anchor))
+                                    : Eigen::Vector3d(pw - anchor);
+                q.x = static_cast<float>(rel.x());
+                q.y = static_cast<float>(rel.y());
+                q.z = static_cast<float>(rel.z());
+                q.intensity = p.intensity;   // the viewer's scalar field
+                merged->push_back(q);
+            }
+        }
+
+        const double out_leaf = std::max(cfg_.output_leaf, cfg_.store_leaf);
+        if (downsample && out_leaf > 1e-6)
+        {
+            CloudPtr filtered(new CloudType());
+            voxelMergeCloud(*merged, out_leaf, *filtered);
             merged.swap(filtered);
         }
 
@@ -470,12 +656,32 @@ namespace hwa_lidar
             return false;
         }
 
-        CloudRGBPtr cloud = buildGlobalCloud(downsample);
-        if (!cloud || cloud->empty())
+        // MAP_COLOR_NONE exports an XYZI cloud (no rgb field at all) so the
+        // viewer - e.g. CloudCompare's scalar field - owns the colour ramp.
+        // Everything else keeps the rainbow-coloured XYZRGB cloud.
+        const bool uncolored = (cfg_.color_mode == MAP_COLOR_NONE);
+        CloudRGBPtr cloud = uncolored ? CloudRGBPtr() : buildGlobalCloud(downsample);
+        CloudPtr cloud_raw = uncolored ? buildGlobalCloudRaw(downsample) : CloudPtr();
+        const size_t npts = uncolored ? cloud_raw->size() : cloud->size();
+        if (npts == 0)
         {
             std::cout << "[MAP] nothing to save (empty global cloud)" << std::endl;
             return false;
         }
+
+        // ---- the cloud is already in the local frame -------------------
+        // buildGlobalCloud()/buildGlobalCloudRaw() subtract the map anchor
+        // *before* the float cast, so the float32 resolution here is ~1e-5 m
+        // instead of the 0.5 m it would be at ECEF magnitudes.  Only report and
+        // record it.
+        const Eigen::Vector3d anchor = _anchor_set ? _anchor : _kfs.front().t;
+
+        double xlo = 0.0, ylo = 0.0, zlo = 0.0;
+        double xhi = 0.0, yhi = 0.0, zhi = 0.0;
+        if (uncolored)
+            cloudExtent(*cloud_raw, xlo, ylo, zlo, xhi, yhi, zhi);
+        else
+            cloudExtent(*cloud, xlo, ylo, zlo, xhi, yhi, zhi);
 
         namespace fs = std::filesystem;
         const fs::path p(path);
@@ -485,17 +691,90 @@ namespace hwa_lidar
             fs::create_directories(p.parent_path(), ec);
         }
 
-        const int ret = pcl::io::savePCDFileBinary(path, *cloud);
+        const int ret = uncolored ? pcl::io::savePCDFileBinary(path, *cloud_raw)
+                                  : pcl::io::savePCDFileBinary(path, *cloud);
+        if (ret == 0)
+        {
+            // Comment lines are ignored by every PCD reader, so this keeps the
+            // file standard compliant while making the frame self-describing.
+            std::ifstream ifs(path, std::ios::binary);
+            if (ifs)
+            {
+                std::ostringstream buf;
+                buf << ifs.rdbuf();
+                ifs.close();
+                std::string content = buf.str();
+
+                std::ostringstream cmt;
+                cmt << std::fixed << std::setprecision(6);
+                if (cfg_.output_enu)
+                {
+                    // Self-describing z-up frame: the origin in both ECEF and
+                    // geodetic coordinates plus the exact ENU->ECEF rotation.
+                    const Eigen::Vector3d blh = hwa_base::Cart2Geod(anchor, false);
+                    const Eigen::Matrix3d C = hwa_base::Cen(blh);
+                    cmt << "# local_frame: ENU (X east, Y north, Z up) anchored at the first map keyframe\n";
+                    cmt << "#   origin ECEF = (" << anchor.x() << ", " << anchor.y()
+                        << ", " << anchor.z() << ")\n";
+                    cmt << "#   origin geodetic(lat_deg, lon_deg, h_m) = ("
+                        << blh.x() * 57.29577951308232 << ", "
+                        << blh.y() * 57.29577951308232 << ", " << blh.z() << ")\n";
+                    cmt << "#   ECEF = C_enu2ecef * pcd_point + origin, with C_enu2ecef =\n";
+                    for (int i = 0; i < 3; ++i)
+                        cmt << "#     " << C(i, 0) << " " << C(i, 1) << " " << C(i, 2) << "\n";
+                }
+                else
+                {
+                    cmt << "# local_frame: ECEF = pcd_point + ("
+                        << anchor.x() << ", " << anchor.y() << ", " << anchor.z() << ")\n";
+                }
+                if (uncolored)
+                    cmt << "# fields: x y z intensity (NO rgb; pick the colour "
+                           "scale in the viewer)\n";
+
+                const size_t pos = content.find('\n');
+                if (pos != std::string::npos)
+                {
+                    content.insert(pos + 1, cmt.str());
+                    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+                    if (ofs)
+                    {
+                        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+                    }
+                }
+            }
+        }
+
         if (ret == 0)
         {
             const double eff_leaf = std::max(cfg_.output_leaf, cfg_.store_leaf);
-            std::cout << "[MAP] saved " << cloud->size() << " points from "
+            std::cout << "[MAP] saved " << npts << " points from "
                       << _kfs.size() << " keyframes (color="
                       << mapcolor2str(cfg_.color_mode)
+                      << (uncolored ? " -> XYZI, no rgb" : " -> XYZRGB")
+                      << ", frame=" << (cfg_.output_enu ? "enu(z-up)" : "ecef")
                       << ", leaf=" << std::fixed << std::setprecision(3) << eff_leaf
                       << " m"
                       << ", " << (corrected() ? "pose-graph corrected" : "raw poses")
                       << ") to " << path << std::endl;
+            if (cfg_.output_enu)
+            {
+                std::cout << "[MAP] written in the local ENU frame (X east, Y north, "
+                             "Z up) at the first keyframe: ECEF = C_enu2ecef*point + ("
+                          << std::fixed << std::setprecision(3)
+                          << anchor.x() << ", " << anchor.y() << ", " << anchor.z()
+                          << ") m (both written into the PCD header), extent=("
+                          << (xhi - xlo) << ", " << (yhi - ylo) << ", "
+                          << (zhi - zlo) << ") m, float32 step ~1e-5 m" << std::endl;
+            }
+            else
+            {
+                std::cout << "[MAP] written in a LOCAL frame (ECEF = point + anchor): anchor=("
+                          << std::fixed << std::setprecision(3)
+                          << anchor.x() << ", " << anchor.y() << ", " << anchor.z()
+                          << ") m, extent=(" << (xhi - xlo) << ", " << (yhi - ylo) << ", "
+                          << (zhi - zlo) << ") m, float32 step ~1e-5 m" << std::endl;
+            }
             return true;
         }
 

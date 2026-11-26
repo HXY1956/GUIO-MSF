@@ -54,8 +54,8 @@ void hwa_fgo::GNSSResidualBlockInfo::Evaluate()
 
 hwa_fgo::GNSSInfo::~GNSSInfo()
 {
-	//for (auto it = parameter_block_data.begin(); it != parameter_block_data.end(); ++it)
-	//	delete it->second;
+	for (auto it = parameter_block_data.begin(); it != parameter_block_data.end(); ++it)
+		delete[] it->second;
 
 	for (int i = 0; i < (int)factors.size(); i++)
 	{
@@ -69,7 +69,7 @@ hwa_fgo::GNSSInfo::~GNSSInfo()
 
 }
 
-void hwa_fgo::GNSSInfo::addResidualBlockInfo(GNSSResidualBlockInfo * residual_block_info, const map<long, std::vector<int>> &para_ids)
+void hwa_fgo::GNSSInfo::addResidualBlockInfo(GNSSResidualBlockInfo * residual_block_info, const map<std::uintptr_t, std::vector<int>> &para_ids)
 {
 	factors.emplace_back(residual_block_info);
 	para_index.emplace_back(para_ids);
@@ -82,7 +82,7 @@ void hwa_fgo::GNSSInfo::addResidualBlockInfo(GNSSResidualBlockInfo * residual_bl
 	{
 		double *addr = parameter_blocks[i];
 		int size = parameter_block_sizes[i];
-		parameter_block_size[reinterpret_cast<long>(addr)] = size;
+		parameter_block_size[reinterpret_cast<std::uintptr_t>(addr)] = size;
 	}
 }
 void hwa_fgo::GNSSInfo::addResidualBlockInfo(GNSSResidualBlockInfo * residual_block_info)
@@ -100,14 +100,14 @@ void hwa_fgo::GNSSInfo::addResidualBlockInfo(GNSSResidualBlockInfo * residual_bl
 		
 		int size = parameter_block_sizes[i];
 		
-		parameter_block_size[reinterpret_cast<long>(addr)] = size;
+		parameter_block_size[reinterpret_cast<std::uintptr_t>(addr)] = size;
 	}
 	
 	for (int i = 0; i < static_cast<int>(residual_block_info->drop_set.size()); i++)
 	{
 		
 		double *addr = parameter_blocks[residual_block_info->drop_set[i]];
-		parameter_block_idx[reinterpret_cast<long>(addr)] = 0;
+		parameter_block_idx[reinterpret_cast<std::uintptr_t>(addr)] = 0;
 	}
 }
 
@@ -150,16 +150,16 @@ void hwa_fgo::GNSSInfo::constructEqu(Matrix variance)
 		for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
 		{
 			int j_col_count = 0; /// colunm index of jacobian matrix
-			//int size_i = parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])];			
-			int size_i = localSize(parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])]);
+			//int size_i = parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];			
+			int size_i = localSize(parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])]);
 			assert(size_i != 7);
 			Matrix jacobian_i = it->jacobians[i].block(0, j_col_count, r_size, size_i);			
 			assert(r_size == jacobian_i.rows());
-			long str = reinterpret_cast<long>(it->parameter_blocks[i]);
+			std::uintptr_t str = reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i]);
 			auto it_find = para_index[obs_count].find(str);
 			if (it_find != para_index[obs_count].end())
 			{
-				std::vector<int> jacobian_col_id = para_index[obs_count][reinterpret_cast<long>(it->parameter_blocks[i])];
+				std::vector<int> jacobian_col_id = para_index[obs_count][reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
 				J.block(j_row_count, jacobian_col_id[0], r_size, size_i) += -jacobian_i;
 				j_col_count = j_col_count + size_i;
 			}
@@ -230,15 +230,15 @@ void hwa_fgo::GNSSInfo::constructEqu(Matrix variance, int var_type)
 		for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
 		{
 			int j_col_count = 0; /// colunm index of jacobian matrix
-			int size_i = localSize(parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])]);
+			int size_i = localSize(parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])]);
 			assert(size_i != 7);
 			Matrix jacobian_i = it->jacobians[i].block(0, j_col_count, r_size, size_i);
 			assert(r_size == jacobian_i.rows());
-			long str = reinterpret_cast<long>(it->parameter_blocks[i]);
+			std::uintptr_t str = reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i]);
 			auto it_find = para_index[obs_count].find(str);
 			if (it_find != para_index[obs_count].end())
 			{
-				std::vector<int> jacobian_col_id = para_index[obs_count][reinterpret_cast<long>(it->parameter_blocks[i])];
+				std::vector<int> jacobian_col_id = para_index[obs_count][reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
 				J.block(j_row_count, jacobian_col_id[0], r_size, size_i) += -jacobian_i;
 				j_col_count = j_col_count + size_i;
 			}
@@ -313,10 +313,10 @@ void hwa_fgo::GNSSInfo::constructEqu_fromCeres(Matrix variance)
 		for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
 		{
 			int j_col_count = 0; /// colunm index of jacobian matrix
-			int size_i = parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])];
+			int size_i = parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
 			Matrix jacobian_i = it->jacobians[i].block(0, j_col_count, r_size, size_i);
 			assert(r_size == jacobian_i.rows());
-			std::vector<int> jacobian_col_id = para_index[obs_count][reinterpret_cast<long>(it->parameter_blocks[i])];
+				std::vector<int> jacobian_col_id = para_index[obs_count][reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
 			J.block(j_row_count, jacobian_col_id[0], r_size, size_i) += -jacobian_i;
 			j_col_count = j_col_count + size_i;
 		}
@@ -368,7 +368,7 @@ void hwa_fgo::GNSSInfo::preMarginalize()
 		std::vector<int> block_sizes = it->cost_function->parameter_block_sizes();
 		for (int i = 0; i < static_cast<int>(block_sizes.size()); i++)
 		{
-			long addr = reinterpret_cast<long>(it->parameter_blocks[i]);
+			std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i]);
 			int size = block_sizes[i];
 			if (parameter_block_data.find(addr) == parameter_block_data.end())
 			{
@@ -422,13 +422,13 @@ void hwa_fgo::GNSSInfo::marginalize()
 	{
 		for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
 		{
-			int idx_i = parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[i])];
-			int size_i = parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])];
+			int idx_i = parameter_block_idx[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
+			int size_i = parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
 			Matrix jacobian_i = it->jacobians[i].leftCols(size_i);
 			for (int j = i; j < static_cast<int>(it->parameter_blocks.size()); j++)
 			{
-				int idx_j = parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[j])];
-				int size_j = parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[j])];
+				int idx_j = parameter_block_idx[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[j])];
+				int size_j = parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[j])];
 				Matrix jacobian_j = it->jacobians[j].leftCols(size_j);
 				if (i == j)
 					A.block(idx_i, idx_j, size_i, size_j) += jacobian_i.transpose() * jacobian_j;
@@ -475,7 +475,7 @@ void hwa_fgo::GNSSInfo::marginalize()
 
 
 
-std::vector<double*> hwa_fgo::GNSSInfo::getParameterBlocks(std::unordered_map<long, double*>& addr_shift)
+std::vector<double*> hwa_fgo::GNSSInfo::getParameterBlocks(std::unordered_map<std::uintptr_t, double*>& addr_shift)
 {
 
 	// Some data is retained in the Marg variable after the iteration. This data is used solely for adding prior residuals during the next optimization step and is not utilized for the subsequent Marg calculation.
@@ -488,17 +488,32 @@ std::vector<double*> hwa_fgo::GNSSInfo::getParameterBlocks(std::unordered_map<lo
 	{
 		if (it.second >= m)
 		{
-				/* auto it_find = addr_shift.find(it.first);
-			if (it_find != addr_shift.end())
+			const auto size_it = parameter_block_size.find(it.first);
+			const auto data_it = parameter_block_data.find(it.first);
+			const auto shift_it = addr_shift.find(it.first);
+			if (size_it == parameter_block_size.end() ||
+				data_it == parameter_block_data.end() ||
+				shift_it == addr_shift.end() ||
+				shift_it->second == nullptr)
 			{
-				
-			}	*/		
-			keep_block_size.push_back(parameter_block_size[it.first]);
-			
-			keep_block_idx.push_back(parameter_block_idx[it.first]);
-		
-			keep_block_data.push_back(parameter_block_data[it.first]);
-			keep_block_addr.push_back(addr_shift[it.first]);
+				valid = false;
+				std::cerr << "[GNSS-MARG][ERROR] incomplete parameter-block mapping: key=0x"
+					<< std::hex << it.first << std::dec
+					<< " size=" << (size_it != parameter_block_size.end())
+					<< " data=" << (data_it != parameter_block_data.end())
+					<< " shift=" << (shift_it != addr_shift.end())
+					<< " target=" << (shift_it != addr_shift.end() && shift_it->second != nullptr)
+					<< std::endl;
+				keep_block_addr.clear();
+				keep_block_size.clear();
+				keep_block_idx.clear();
+				keep_block_data.clear();
+				return {};
+			}
+			keep_block_size.push_back(size_it->second);
+			keep_block_idx.push_back(it.second);
+			keep_block_data.push_back(data_it->second);
+			keep_block_addr.push_back(shift_it->second);
 			
 		}
 	}

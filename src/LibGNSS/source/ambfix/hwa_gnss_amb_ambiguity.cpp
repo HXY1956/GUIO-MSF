@@ -279,7 +279,7 @@ namespace hwa_gnss
         }
 
         // 清除当前模式下过期的模糊度固定次数计数
-        for (auto it : _fix_epo_num[mode]) {
+        for (auto& it : _fix_epo_num[mode]) {
             if (abs(t.diff(_last_fix_time[mode][it.first])) > _interval + 0.01)
                 it.second = 0;
         }

@@ -34,6 +34,16 @@ namespace hwa_ins
         // The viewer colours them by height; hiding only skips the drawing.
         void AddLidarMapCloud(const VPointCloud &points);
         void ClearLidarMap();
+        // Incremental visual 3D feature-point map (the landmarks the VINS
+        // front end triangulated and the last nonlinear optimization declared
+        // valid, i.e. solver_flag == 1).  Every point carries the id of the
+        // feature it comes from: an id that arrives again MOVES its existing
+        // point instead of appending a duplicate, so the caller can simply
+        // re-send the whole set once the pose graph corrected the historical
+        // landmarks.  A feature that slides out of the estimator window is NOT
+        // removed here - only ClearVisualFeatureMap() empties this map.
+        void UpdateVisualFeatureMap(const std::vector<std::pair<double, Eigen::Vector3d>> &points);
+        void ClearVisualFeatureMap();
         void SetPlaneCloud(const std::vector<Triple> &_pcs, const std::vector<std::vector<Triple>> & _near_points);
         void AddNewPoint(const Triple &p);
         void AddNewPoint(const std::vector<Triple> &p);
@@ -66,6 +76,12 @@ namespace hwa_ins
         // which immediate-mode drawing cannot serve at interactive rates.
         std::vector<float> mv_lidar_map_xyz;            // x,y,z triplets
         std::vector<unsigned char> mv_lidar_map_rgb;    // r,g,b triplets
+        // Visual feature map, same client-side vertex-array layout as the lidar
+        // preview.  mv_vis_feat_slot maps a feature id to its point index so a
+        // repeated update overwrites the point in place (no duplicates).
+        std::vector<float> mv_vis_feat_xyz;             // x,y,z triplets
+        std::vector<unsigned char> mv_vis_feat_rgb;     // r,g,b triplets
+        std::map<double, size_t> mv_vis_feat_slot;      // feature id -> point index
         std::vector<Triple> pcs;
         std::vector<std::vector<Triple>> near_points;
         std::vector<Frames> mv_frames;

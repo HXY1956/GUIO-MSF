@@ -68,6 +68,9 @@ namespace hwa_vis
         bool is_initialized_NonKey;     ///< A indicator to show if feature is initialized by nonkeyframe
         bool isLost = false;            ///< A indicator to show if feature track lost
         double inv_depth = -1;
+        int solver_flag = 0;
+        int initial_flag = 0;
+        int track_cnt = 0;
         
         static double translation_threshold;            ///< transformation matrix threshold
         static double huber_epsilon;                    ///< kernel function

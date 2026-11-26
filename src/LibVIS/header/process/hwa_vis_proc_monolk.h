@@ -5,12 +5,15 @@
 #include "hwa_set_vis.h"
 #include "hwa_vis_proc_utility.h"
 #include "hwa_vis_proc_imgproc.h"
+#ifdef VIS_WITH_CUDA
 #include "hwa_vis_proc_cudafunction.h"
+#endif
 #include "hwa_base_eigendef.h"
 
 using namespace hwa_base;
 
 namespace hwa_vis {
+#ifdef VIS_WITH_CUDA
     class vis_mono_lk_gpu : public vis_imgproc<cv::cuda::GpuMat>
     {
     using Points = std::vector<cv::Point2f>;
@@ -139,13 +142,6 @@ namespace hwa_vis {
         cv::cuda::GpuMat d_status;
         cv::cuda::GpuMat d_status_new;
 
-        cv::Matx33d _R_cam0_imu;
-        cv::Vec3d _t_cam0_imu;
-
-        std::string _cam0_distortion_model;
-        cv::Vec4d _cam0_intrinsics;
-        cv::Vec4d _cam0_distortion_coeffs;
-
         cv::Mat _img0;
         std::ofstream TimeCostDebugOutFile;
 
@@ -180,6 +176,8 @@ namespace hwa_vis {
         bool IsInitialized;
         std::map<int, int> Grid;
     };
+
+#endif  // VIS_WITH_CUDA
 
     class vis_mono_lk_cpu : public vis_imgproc<cv::Mat>
     {
@@ -243,15 +241,6 @@ namespace hwa_vis {
             const double& success_probability,
             std::vector<int>& inlier_markers);
 
-        void undistortPoints(
-            const std::vector<cv::Point2f>& pts_in,
-            const cv::Vec4d& intrinsics,
-            const std::string& distortion_model,
-            const cv::Vec4d& distortion_coeffs,
-            std::vector<cv::Point2f>& pts_out,
-            const cv::Matx33d& rectification_matrix = cv::Matx33d::eye(),
-            const cv::Vec4d& new_intrinsics = cv::Vec4d(1, 1, 0, 0));
-
     public:
         typedef std::map<int, std::vector<FeaturePoint> > GridFeatures;
 
@@ -279,13 +268,6 @@ namespace hwa_vis {
         int after_setmask = 0;                    ///<  cur feature number after set mask
         int after_ransac = 0;                        ///<  cur feature number after ransac
         int after_twopoint_ransac = 0;            ///<  cur feature number after two point ransac
-
-        std::string _cam0_distortion_model;            ///<  distortion model of camera
-        cv::Vec4d _cam0_intrinsics;                ///<  intrinsics of camera
-        cv::Vec4d _cam0_distortion_coeffs;        ///<  distortion coeffs of camera
-
-        cv::Matx33d _R_cam0_imu;                ///<  rotation from camera to IMU
-        cv::Vec3d _t_cam0_imu;                    ///<  translation from camera to IMU
     };
 
     // VINS-Mono style CPU mono front-end. Feature extraction/management follows
@@ -338,15 +320,6 @@ namespace hwa_vis {
 
         void drawFeatures();
 
-        void undistortPoints(
-            const std::vector<cv::Point2f>& pts_in,
-            const cv::Vec4d& intrinsics,
-            const std::string& distortion_model,
-            const cv::Vec4d& distortion_coeffs,
-            std::vector<cv::Point2f>& pts_out,
-            const cv::Matx33d& rectification_matrix = cv::Matx33d::eye(),
-            const cv::Vec4d& new_intrinsics = cv::Vec4d(1, 1, 0, 0));
-
         void rescalePoints(
             std::vector<cv::Point2f>& pts1, std::vector<cv::Point2f>& pts2,
             float& scaling_factor);
@@ -374,6 +347,7 @@ namespace hwa_vis {
         std::vector<cv::Point2f> n_pts;          ///< used in add new features
         std::vector<cv::Point2f> prev_pts, cur_pts;    ///< record pts in cur and prev feature point
         std::vector<int> prev_ids, cur_ids;      ///< record id in cur and prev img
+        std::vector<int> cur_lt;      ///< record id in cur and prev img
         std::vector<int> track_cnt;              ///< track number
         std::vector<Eigen::Vector2d> cur_velocities; ///< normalized velocity aligned with cur_pts
         ONE_FRAME curr_img_msg;                  ///< store information about cur img
@@ -384,7 +358,13 @@ namespace hwa_vis {
         int n_id = 0;                            ///< ID number
 
         bool IsInitialized = false;              ///< used for class parameter initial
-        bool flow_back = true;                   ///< KLT back to check
+        bool flow_back = false;                  ///< KLT back-to-check (VINS-Mono: off)
+        /// VINS-Fusion style extras.  VINS-Mono's own feature_tracker has
+        /// neither of them: it runs plain KLT -> F-matrix RANSAC -> setMask.
+        /// Leaving both false reproduces the VINS-Mono behaviour; set them to
+        /// true to restore the IMU-aided tracking of this port.
+        bool use_imu_prediction = false;         ///< IMU predicted KLT initial guess
+        bool use_two_point_ransac = false;       ///< 2-point RANSAC on that rotation
 
         int before_tracking = 0;                 ///< cur feature number before tracking
         int after_tracking = 0;                  ///< cur feature number after tracking
@@ -392,13 +372,6 @@ namespace hwa_vis {
         int after_ransac = 0;                    ///< cur feature number after ransac
         int after_twopoint_ransac = 0;           ///< cur feature number after two point ransac
         int vins_min_dist = 30;                  ///< MIN_DIST for goodFeaturesToTrack / mask
-
-        std::string _cam0_distortion_model;      ///< distortion model of camera
-        cv::Vec4d _cam0_intrinsics;              ///< intrinsics of camera
-        cv::Vec4d _cam0_distortion_coeffs;       ///< distortion coeffs of camera
-
-        cv::Matx33d _R_cam0_imu;                 ///< rotation from camera to IMU
-        cv::Vec3d _t_cam0_imu;                   ///< translation from camera to IMU
     };
 }
 

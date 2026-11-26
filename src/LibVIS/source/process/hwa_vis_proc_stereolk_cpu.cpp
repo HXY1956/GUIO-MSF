@@ -256,7 +256,7 @@ void vis_stereo_lk_cpu::stereoMatch(const vector<cv::Point2f>& cam0_points,
         string _cam0_distortion_model = distortion2str(cam0_distortion_model);
 
         // 去畸变处理：将摄像头 0 的特征点去畸变，得到去畸变后的特征点
-        undistortPoints(cam0_points, _cam0_intrinsics, _cam0_distortion_model,
+        vis_imgproc_base::undistortPoints(cam0_points, _cam0_intrinsics, _cam0_distortion_model,
             _cam0_distortion_coeffs, cam0_points_undistorted,
             _R_cam0_cam1);
 
@@ -1316,105 +1316,6 @@ void vis_stereo_lk_cpu::pruneGridFeatures()
     }
     return;
 }
-
-vector<cv::Point2f> vis_stereo_lk_cpu::distortPoints(
-    const vector<cv::Point2f>& pts_in,             // 输入的特征点（去畸变后的点）
-    const cv::Vec4d& intrinsics,                   // 相机内参
-    const string& distortion_model,                // 畸变模型类型（如 radtan 或 equidistant）
-    const cv::Vec4d& distortion_coeffs)            // 畸变系数
-{
-    // 构建相机内参矩阵 K（相机内参）
-    const cv::Matx33d K(intrinsics[0], 0.0, intrinsics[2],
-        0.0, intrinsics[1], intrinsics[3],
-        0.0, 0.0, 1.0);
-
-    vector<cv::Point2f> pts_out;  // 输出的畸变后的特征点
-
-    // 根据畸变模型进行畸变处理
-    if (distortion_model == "radtan")  // 如果是针孔相机的径向畸变模型
-    {
-        // 将输入的特征点转换为齐次坐标
-        vector<cv::Point3f> homogenous_pts;
-        cv::convertPointsToHomogeneous(pts_in, homogenous_pts);
-
-        // 使用 projectPoints 将齐次坐标转换为畸变后的点
-        cv::projectPoints(homogenous_pts, cv::Vec3d::zeros(), cv::Vec3d::zeros(), K,
-            distortion_coeffs, pts_out);
-    }
-    else if (distortion_model == "equidistant")  // 如果是等距畸变模型（如鱼眼镜头）
-    {
-        // 使用 cv::fisheye::distortPoints 进行畸变处理
-        cv::fisheye::distortPoints(pts_in, pts_out, K, distortion_coeffs);
-    }
-    else
-    {
-        // 如果模型不认识，则打印警告并使用默认的径向畸变模型进行畸变处理
-        printf("The model %s is unrecognized, using radtan instead...",
-            distortion_model.c_str());
-
-        // 将输入的特征点转换为齐次坐标
-        vector<cv::Point3f> homogenous_pts;
-        cv::convertPointsToHomogeneous(pts_in, homogenous_pts);
-
-        // 使用 projectPoints 将齐次坐标转换为畸变后的点
-        cv::projectPoints(homogenous_pts, cv::Vec3d::zeros(), cv::Vec3d::zeros(), K,
-            distortion_coeffs, pts_out);
-    }
-
-    // 返回畸变后的特征点
-    return pts_out;
-}
-
-
-void vis_stereo_lk_cpu::undistortPoints(
-    const vector<cv::Point2f>& pts_in,             // 输入的特征点（畸变后的点）
-    const cv::Vec4d& intrinsics,                   // 相机内参
-    const string& distortion_model,                // 畸变模型类型（如 radtan 或 equidistant）
-    const cv::Vec4d& distortion_coeffs,            // 畸变系数
-    vector<cv::Point2f>& pts_out,                  // 输出的去畸变后的特征点
-    const cv::Matx33d& rectification_matrix,       // 视差矩阵（用于图像校正）
-    const cv::Vec4d& new_intrinsics)               // 新的相机内参（去畸变后的内参）
-{
-    // 如果输入的特征点为空，则直接返回
-    if (pts_in.size() == 0)
-        return;
-
-    // 构建相机内参矩阵 K（原始相机内参）
-    const cv::Matx33d K(
-        intrinsics[0], 0.0, intrinsics[2],
-        0.0, intrinsics[1], intrinsics[3],
-        0.0, 0.0, 1.0);
-
-    // 构建新的相机内参矩阵 K_new（去畸变后的内参）
-    const cv::Matx33d K_new(
-        new_intrinsics[0], 0.0, new_intrinsics[2],
-        0.0, new_intrinsics[1], new_intrinsics[3],
-        0.0, 0.0, 1.0);
-
-    // 根据畸变模型进行去畸变处理
-    if (distortion_model == "radtan")  // 如果是针孔相机的径向畸变模型
-    {
-        // 使用 cv::undistortPoints 进行去畸变处理
-        cv::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    else if (distortion_model == "equidistant")  // 如果是等距畸变模型（如鱼眼镜头）
-    {
-        // 使用 cv::fisheye::undistortPoints 进行去畸变处理
-        cv::fisheye::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    else
-    {
-        // 如果模型不认识，则打印警告并使用默认的径向畸变模型进行处理
-        printf("The model %s is unrecognized, use radtan instead...",
-            distortion_model.c_str());
-        cv::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    return;
-}
-
 
 bool vis_stereo_lk_cpu::featureCompareByResponse(
     const FeaturePoint& f1,

@@ -32,10 +32,12 @@ PUBLIC
 LibBASE
 glfw
 opengl32
+${OpenCV_LIBS}
 )
 target_include_directories(LibIMU 
 PUBLIC
 ${IMU_HEADER_DIR}
+${OpenCV_INCLUDE_DIRS}
 )
 target_compile_definitions(LibIMU PUBLIC
 WIN32_LEAN_AND_MEAN   

@@ -187,7 +187,7 @@ void hwa_vis::vis_mono_lk_gpu::publish()
 
     Points curr_cam0_points_undistorted(0);
     Points curr_cam1_points_undistorted(0);
-    undistortPoints(
+    this->undistortPoints(
         d_currPts0, _cam0_intrinsics, _cam0_distortion_model,
         _cam0_distortion_coeffs, curr_cam0_points_undistorted);
     thrust::host_vector<int> _ids(ids.begin(), ids.end());
@@ -264,10 +264,10 @@ void hwa_vis::vis_mono_lk_gpu::twoPointRansac(
 
     Points pts1_undistorted(pts1.cols);
     Points pts2_undistorted(pts2.cols);
-    undistortPoints(
+    this->undistortPoints(
         pts1, intrinsics, distortion_model,
         distortion_coeffs, pts1_undistorted);
-    undistortPoints(
+    this->undistortPoints(
         pts2, intrinsics, distortion_model,
         distortion_coeffs, pts2_undistorted);
 

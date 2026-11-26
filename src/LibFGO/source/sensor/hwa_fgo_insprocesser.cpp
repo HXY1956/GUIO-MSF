@@ -162,15 +162,24 @@ namespace hwa_fgo {
         assert(wm.size() == 1);
         for (int i = 0; i < wm.size(); i++)
         {
-            _fgo_info->_accBuf.push(std::make_pair(t, vm[i] / _shm->ts));
-            _fgo_info->_gyrBuf.push(std::make_pair(t, wm[i] / _shm->ts));
+            const Eigen::Vector3d acc = vm[i] / _shm->ts;
+            const Eigen::Vector3d gyr = wm[i] / _shm->ts;
+            _fgo_info->_accBuf.push(std::make_pair(t, acc));
+            _fgo_info->_gyrBuf.push(std::make_pair(t, gyr));
+            _fgo_info->_imu_history[t] = std::make_pair(acc, gyr);
         }
     }
 
     int insprocesser::ProcessOneEpoch() {
         _sins->Update(_wm_mimu, _vm_mimu, _shm_mimu);
         _input_imu_data(dTime(), _wm_mimu[0], _vm_mimu[0]);
-        _fgo_info->_gravity = _sins->eth.Cen  * -_sins->eth.gcc;  // NAV_REFERENCE_FRAME::E_F
+
+        const Eigen::Vector3d g_up_enu = -_sins->eth.gcc;  // ENU "up"
+        _fgo_info->_gravity = _fgo_info->_local_window
+            ? g_up_enu                                       // local window frame
+            : Eigen::Vector3d(_sins->eth.Cen * g_up_enu);    // NAV_REFERENCE_FRAME::E_F
+
+        //_fgo_info->_gravity = Triple{ 0,0,9.8};
 
         if (FuseType == hwa_ins::STACK) {
             for (int imui = 0; imui <= _num_of_imu_axiliary; imui++) sins_mimu[imui]->Update(_wm_mimu[imui], _vm_mimu[imui], _shm_mimu[imui]);
@@ -189,66 +198,38 @@ namespace hwa_fgo {
             problem.AddParameterBlock(_fgo_info->_para_pose[i], SIZE_POSE, local_parameterization);
             problem.AddParameterBlock(_fgo_info->_para_speed_bias[i], SIZE_SPEEDBIAS);
 
-            Eigen::Vector3d pos(_fgo_info->_para_pose[i][0], _fgo_info->_para_pose[i][1], _fgo_info->_para_pose[i][2]);
-            Eigen::Quaterniond quat(_fgo_info->_para_pose[i][6], _fgo_info->_para_pose[i][3], _fgo_info->_para_pose[i][4], _fgo_info->_para_pose[i][5]);
-            InitialPoseFactor* initial_pose = new InitialPoseFactor(pos, quat);
-            initial_pose->sqrt_info = 1e-7 * Eigen::Matrix<double, 6, 6>::Identity();
-            problem.AddResidualBlock(initial_pose, NULL, _fgo_info->_para_pose[i]);
+            //Eigen::Vector3d pos(_fgo_info->_para_pose[i][0], _fgo_info->_para_pose[i][1], _fgo_info->_para_pose[i][2]);
+            //Eigen::Quaterniond quat(_fgo_info->_para_pose[i][6], _fgo_info->_para_pose[i][3], _fgo_info->_para_pose[i][4], _fgo_info->_para_pose[i][5]);
+            //InitialPoseFactor* initial_pose = new InitialPoseFactor(pos, quat);
+            //initial_pose->sqrt_info = 1e-7 * Eigen::Matrix<double, 6, 6>::Identity();
+            //problem.AddResidualBlock(initial_pose, NULL, _fgo_info->_para_pose[i]);
 
-            InitialVelBiasFactor* initial_bias = new InitialVelBiasFactor(
-                Eigen::Vector3d(_fgo_info->_para_speed_bias[i][0], _fgo_info->_para_speed_bias[i][1], _fgo_info->_para_speed_bias[i][2]),
-                Eigen::Vector3d(_fgo_info->_para_speed_bias[i][3], _fgo_info->_para_speed_bias[i][4], _fgo_info->_para_speed_bias[i][5]),
-                Eigen::Vector3d(_fgo_info->_para_speed_bias[i][6], _fgo_info->_para_speed_bias[i][7], _fgo_info->_para_speed_bias[i][8]));
-            initial_bias->sqrt_info = 1e-7 * Eigen::Matrix<double, 9, 9>::Identity();
-            problem.AddResidualBlock(initial_bias, NULL, _fgo_info->_para_speed_bias[i]);
+            //InitialVelBiasFactor* initial_bias = new InitialVelBiasFactor(
+            //    Eigen::Vector3d(_fgo_info->_para_speed_bias[i][0], _fgo_info->_para_speed_bias[i][1], _fgo_info->_para_speed_bias[i][2]),
+            //    Eigen::Vector3d(_fgo_info->_para_speed_bias[i][3], _fgo_info->_para_speed_bias[i][4], _fgo_info->_para_speed_bias[i][5]),
+            //    Eigen::Vector3d(_fgo_info->_para_speed_bias[i][6], _fgo_info->_para_speed_bias[i][7], _fgo_info->_para_speed_bias[i][8]));
+            //initial_bias->sqrt_info = 1e-7 * Eigen::Matrix<double, 9, 9>::Identity();
+            //problem.AddResidualBlock(initial_bias, NULL, _fgo_info->_para_speed_bias[i]);
         }
-
-        //problem.Evaluate(
-        //    ceres::Problem::EvaluateOptions(),
-        //    &cost,
-        //    &residuals,
-        //    nullptr,
-        //    nullptr);
-
-        //std::cout
-        //    << std::fixed
-        //    << std::setprecision(10)
-        //    << "initial bias cost = "
-        //    << cost - cost_save
-        //    << std::endl;
-
-        //cost_save = cost;
 
         for (int i = 0; i < _fgo_info->rover_count - 1; i++)
         {
             int j = i + 1;
-            if (_fgo_info->_pre_integrations[j]->sum_dt > 5)
+            if (_fgo_info->_pre_integrations[j] == nullptr ||
+                _fgo_info->_pre_integrations[j]->sum_dt <= 1e-6)
                 continue;
+            if (_fgo_info->_pre_integrations[j]->sum_dt > 5.0)
+            {
+                std::cout << "[FGO][WARN] IMU interval "
+                          << _fgo_info->_pre_integrations[j]->sum_dt
+                          << " s (> 5 s): "
+                          << std::endl;
+                continue;
+            }
+
             IMUFactor* imu_factor = new IMUFactor(_fgo_info->_pre_integrations[j]);
             problem.AddResidualBlock(imu_factor, NULL, _fgo_info->_para_pose[i], _fgo_info->_para_speed_bias[i], _fgo_info->_para_pose[j], _fgo_info->_para_speed_bias[j]);
-
-            // DEBUG(temp): compare preintegrated rotation vs optimized rotation per node pair
-            {
-                if (_fgo_info->_pre_integrations[j] != nullptr) {
-                    const auto* pre = _fgo_info->_pre_integrations[j];
-                    const double w = pre->delta_q.w();
-                    double rot_meas = (w > 1.0 ? 0.0 : (w < -1.0 ? 3.141592653589793 : acos(w))) * 2.0;
-                    Eigen::Quaterniond qi(_fgo_info->_para_pose[i][6], _fgo_info->_para_pose[i][3],
-                        _fgo_info->_para_pose[i][4], _fgo_info->_para_pose[i][5]);
-                    Eigen::Quaterniond qj(_fgo_info->_para_pose[j][6], _fgo_info->_para_pose[j][3],
-                        _fgo_info->_para_pose[j][4], _fgo_info->_para_pose[j][5]);
-                    Eigen::Quaterniond dq_opt = qi.conjugate() * qj;
-                    dq_opt.normalize();
-                    const double cw = dq_opt.w();
-                    double rot_opt = (cw > 1.0 ? 0.0 : (cw < -1.0 ? 3.141592653589793 : acos(cw))) * 2.0;
-                    Eigen::Vector3d dp(_fgo_info->_para_pose[j][0] - _fgo_info->_para_pose[i][0],
-                        _fgo_info->_para_pose[j][1] - _fgo_info->_para_pose[i][1],
-                        _fgo_info->_para_pose[j][2] - _fgo_info->_para_pose[i][2]);
-                    //printf("[IMU] pair i=%d j=%d rot_meas=%.5f rot_opt=%.5f dist=%.4f dt=%.4f\n",
-                    //       i, j, rot_meas, rot_opt, dp.norm(), pre->sum_dt);
-                }
-            }
-        
+    
             //cost_save = cost;
             //problem.Evaluate(
             //    ceres::Problem::EvaluateOptions(),
@@ -268,9 +249,10 @@ namespace hwa_fgo {
 
     void insprocesser::_addMarginInfo() {
 
-        if (!_fgo_info->time_to_margin()) return;
+        const bool second_new = _fgo_info->_margin_flag == fgo_info::MARGIN_SECOND_NEW;
+        const int drop = second_new ? _fgo_info->_margin_drop_index : 0;
 
-        if (_fgo_info->_pre_integrations[1]->sum_dt <= 5)
+        if (!second_new && _fgo_info->_pre_integrations[1] != nullptr && _fgo_info->_pre_integrations[1]->sum_dt > 1e-6 && _fgo_info->_pre_integrations[1]->sum_dt < 5)
         {
             IMUFactor* imu_factor = new IMUFactor(_fgo_info->_pre_integrations[1]);
             ResidualBlockInfo* residual_block_info = new ResidualBlockInfo(imu_factor, NULL,
@@ -279,10 +261,27 @@ namespace hwa_fgo {
             _fgo_info->marginalization_info->addResidualBlockInfo(residual_block_info);
         }
 
-        for (int i = 1; i <= _fgo_info->rover_count - 1; i++)
+        if (second_new)
         {
-            _fgo_info->addr_shift[reinterpret_cast<long>(_fgo_info->_para_pose[i])] = _fgo_info->_para_pose[i - 1];
-            _fgo_info->addr_shift[reinterpret_cast<long>(_fgo_info->_para_speed_bias[i])] = _fgo_info->_para_speed_bias[i - 1];
+            const int last = _fgo_info->rover_count - 1;
+            for (int i = 0; i <= last; ++i)
+            {
+                if (i == drop) continue;
+                double* dst_pose = i == last
+                    ? _fgo_info->_para_pose[drop] : _fgo_info->_para_pose[i];
+                double* dst_bias = i == last
+                    ? _fgo_info->_para_speed_bias[drop] : _fgo_info->_para_speed_bias[i];
+                _fgo_info->addr_shift[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_pose[i])] = dst_pose;
+                _fgo_info->addr_shift[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_speed_bias[i])] = dst_bias;
+            }
+        }
+        else
+        {
+            for (int i = 1; i <= _fgo_info->rover_count - 1; i++)
+            {
+                _fgo_info->addr_shift[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_pose[i])] = _fgo_info->_para_pose[i - 1];
+                _fgo_info->addr_shift[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_speed_bias[i])] = _fgo_info->_para_speed_bias[i - 1];
+            }
         }
     }
 }
@@ -535,60 +534,6 @@ namespace hwa_fgo {
         if (_fcalibstd)_fcalibstd->write(os.str().c_str(), os.str().size());
     }
 
-    void insprocesser::init_par()
-    {
-        // attitude
-        param_of_sins->delAllParam();
-        for (int ipar = (int)hwa_base::par_type::ATT_X; ipar <= (int)hwa_base::par_type::ATT_Z; ipar++)
-            param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, ""));
-        // velocity
-        for (int ipar = (int)hwa_base::par_type::VEL_X; ipar <= (int)hwa_base::par_type::VEL_Z; ipar++)
-            param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, ""));
-        // position 
-        for (int ipar = (int)hwa_base::par_type::CRD_X; ipar <= (int)hwa_base::par_type::CRD_Z; ipar++)
-            param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, ""));
-        // bias
-        for (int ipar = (int)hwa_base::par_type::eb_X; ipar <= (int)hwa_base::par_type::db_Z; ipar++)
-            param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, ""));
-
-        //multi-imu
-        if (_num_of_imu_axiliary > 0 && FuseType == hwa_ins::STACK)
-        {
-            //imui--imu0, i=1,2,...,_num_of_imu_axiliary
-            for (int i = 1; i <= _num_of_imu_axiliary; i++)
-            {
-                // attitude
-                for (int ipar = (int)hwa_base::par_type::ATT_X; ipar <= (int)hwa_base::par_type::ATT_Z; ipar++)
-                    param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, "imu" + hwa_base::base_type_conv::int2str(i)));
-                // velocity
-                for (int ipar = (int)hwa_base::par_type::VEL_X; ipar <= (int)hwa_base::par_type::VEL_Z; ipar++)
-                    param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, "imu" + hwa_base::base_type_conv::int2str(i)));
-                // position 
-                for (int ipar = (int)hwa_base::par_type::CRD_X; ipar <= (int)hwa_base::par_type::CRD_Z; ipar++)
-                    param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, "imu" + hwa_base::base_type_conv::int2str(i)));
-                // bias
-                for (int ipar = (int)hwa_base::par_type::eb_X; ipar <= (int)hwa_base::par_type::db_Z; ipar++)
-                    param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, "imu" + hwa_base::base_type_conv::int2str(i)));
-
-                if (_estimate_imui_extrinsic)
-                {
-                    //extrinsic orientation
-                    for (int ipar = (int)hwa_base::par_type::EXTRINSIC_ATT_X; ipar <= (int)hwa_base::par_type::EXTRINSIC_ATT_Z; ipar++)
-                        param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, "imu" + hwa_base::base_type_conv::int2str(i)));
-                    //extrinsic position 
-                    for (int ipar = (int)hwa_base::par_type::EXTRINSIC_CRD_X; ipar <= (int)hwa_base::par_type::EXTRINSIC_CRD_Z; ipar++)
-                        param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type(ipar), ipar, "imu" + hwa_base::base_type_conv::int2str(i)));
-                }
-                //extrinsic time
-                if (_estimate_imui_t)
-                {
-                    param_of_sins->addParam(hwa_base::base_par(_name, hwa_base::par_type((int)hwa_base::par_type::EXTRINSIC_T), (int)hwa_base::par_type::EXTRINSIC_T, "imu" + hwa_base::base_type_conv::int2str(i)));
-                }
-            }
-        }
-        param_of_sins->reIndex();
-    }
-
     void insprocesser::MeasCrt() {
         _sins->_imu.Update(_sins->_wm, _sins->_vm, *_shm);
         for (int imui = 0; imui <= _num_of_imu_axiliary; imui++)
@@ -610,6 +555,22 @@ namespace hwa_fgo {
 
     void insprocesser::UpdateLidarMapView(const std::vector<Triple>& ecef_points) {
         _publisher.UpdateLidarMapCloud(ecef_points);
+    }
+
+    void insprocesser::ReplaceLidarMapView(const std::vector<Triple>& ecef_points) {
+        _publisher.ClearLidarMapCloud();
+        _publisher.UpdateLidarMapCloud(ecef_points);
+    }
+
+    void insprocesser::UpdateVisualFeatureMapView(
+        const std::vector<std::pair<double, Eigen::Vector3d>>& ecef_points) {
+        _publisher.UpdateVisualFeatureMap(ecef_points);
+    }
+
+    void insprocesser::ReplaceVisualFeatureMapView(
+        const std::vector<std::pair<double, Eigen::Vector3d>>& ecef_points) {
+        _publisher.ClearVisualFeatureMap();
+        _publisher.UpdateVisualFeatureMap(ecef_points);
     }
 
     std::string insprocesser::output_ins_path() const {

@@ -138,6 +138,17 @@ void IntegrationBase::midPointIntegration(double _dt,
         //step_V = V;
         jacobian = F * jacobian;
         covariance = F * covariance * F.transpose() + V * noise * V.transpose();
+
+        //std::cout << std::setprecision(6) << "dt: " << std::endl << _dt << std::endl;
+        //std::cout << std::setprecision(6) << "acc0: " << std::endl << a_0_x.transpose() << std::endl;
+        //std::cout << std::setprecision(6) << "acc1: " << std::endl << a_1_x.transpose() << std::endl;
+        //std::cout << std::setprecision(6) << "gyo: " << std::endl << w_x.transpose() << std::endl;
+        //std::cout << std::setprecision(6) << "linearized_ba: " << std::endl << linearized_ba.transpose() << std::endl;
+        //std::cout << std::setprecision(6) << "linearized_bg: " << std::endl << linearized_bg.transpose() << std::endl;
+        //std::cout << std::setprecision(6) << "F: " << std::endl << F << std::endl;
+  //      std::cout << std::setprecision(6) << "jacobian: " << std::endl << jacobian << std::endl;
+		//std::cout << std::setprecision(6) << "noise: " << std::endl << noise << std::endl;
+  //      std::cout << std::setprecision(6) << "covariance: " << std::endl << covariance << std::endl;
     }
 
 }

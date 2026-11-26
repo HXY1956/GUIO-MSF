@@ -21,6 +21,12 @@ foreach(fold ${file_fold})
     file(GLOB_RECURSE tmp_source
      ${SRC_DIR}/LibVIS/source/${fold}/*.cpp
      ${SRC_DIR}/LibVIS/source/${fold}/*.cu)
+    if(NOT VIS_WITH_CUDA)
+        # CUDA front-end excluded: *_gpu.cpp and the *.cu kernels are the only
+        # translation units that reference cv::cuda / the CUDA runtime.
+        list(FILTER tmp_source EXCLUDE REGEX "_gpu\\.cpp$")
+        list(FILTER tmp_source EXCLUDE REGEX "\\.cu$")
+    endif()
     source_group("Source Files\\${fold}" FILES ${tmp_source})
     list(APPEND VIS_ALL_SRC ${tmp_source})
 endforeach()
@@ -36,8 +42,11 @@ target_sources(LibVIS
 )
 
 target_compile_definitions(LibVIS PRIVATE 
-EIGEN_HAS_CUDA_FP16=0
 NOMINMAX)
+
+if(VIS_WITH_CUDA)
+    target_compile_definitions(LibVIS PRIVATE EIGEN_HAS_CUDA_FP16=0)
+endif()
 
 target_precompile_headers(LibVIS PRIVATE
     ${SRC_DIR}/LibVIS/pch/pch_libvis.h
@@ -67,7 +76,6 @@ target_link_directories(
 target_link_libraries(LibVIS
     PUBLIC
     LibBASE
-    CUDA::cudart
     ${SRC_DIR}/LibVIS/HikVision_Includes/MvCameraControl.lib
     ${SRC_DIR}/LibVIS/Daheng_Includes/GxIAPICPPEx.lib
     ${OpenCV_LIBS}
@@ -79,15 +87,23 @@ target_link_libraries(LibVIS
     Qt6::Gui
     openvino::runtime
 )
+
+if(VIS_WITH_CUDA)
+    target_link_libraries(LibVIS PUBLIC CUDA::cudart)
+    target_compile_definitions(LibVIS PUBLIC VIS_WITH_CUDA=1)
+endif()
+
 set_target_properties(LibVIS PROPERTIES
-   CUDA_SEPARABLE_COMPILATION ON
-   CUDA_RESOLVE_DEVICE_SYMBOLS ON
-   CUDA_ARCHITECTURES "89"
-LINKER_LANGUAGE CUDA
    AUTOMOC ON         
    AUTORCC ON
    AUTOUIC ON
 )
 
-# Note: keep this file newer than the sources so the file(GLOB ...) targets
-# pick up newly added VINS-style front-end sources (hwa_vis_proc_*_vins_cpu.cpp).
+if(VIS_WITH_CUDA)
+    set_target_properties(LibVIS PROPERTIES
+        CUDA_SEPARABLE_COMPILATION ON
+        CUDA_RESOLVE_DEVICE_SYMBOLS ON
+        CUDA_ARCHITECTURES "89"
+        LINKER_LANGUAGE CUDA
+    )
+endif()

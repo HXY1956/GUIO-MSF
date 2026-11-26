@@ -59,7 +59,7 @@ namespace hwa_lidar
         *      4     4    float32   y            [m]
         *      8     4    float32   z            [m]
         *     12     4    float32   intensity
-        *     16     2    uint16    ring         (read, unused downstream)
+        *     16     2    uint16    ring
         *     18     4    float32   time         [s, offset from the scan stamp]
         *
         * The returned time values are seconds and are NOT scaled: they are an
@@ -73,7 +73,8 @@ namespace hwa_lidar
         */
         CloudPtr readKittiBinData(const std::string &in_file,
                                   std::vector<double>* t_sec,
-                                  LIDAR_POINT_TIME_KIND* kind);
+                                  LIDAR_POINT_TIME_KIND* kind,
+                                  std::vector<int>* rings = nullptr);
 
         /// install the lidar->world pose provider used for motion compensation
         void setPoseLookup(const std::function<bool(double, SO3&, Triple&)>& f)

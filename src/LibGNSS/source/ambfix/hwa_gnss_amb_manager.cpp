@@ -149,42 +149,30 @@ void hwa_gnss::gnss_amb_manager::removeSat(const int& sat_global_id, const int& 
 }
 
 
-void hwa_gnss::gnss_amb_manager::slidingWindow()
+void hwa_gnss::gnss_amb_manager::slidingWindow(int drop)
 {
-	// Move the sliding window to remove the first frame from the ambiguity set.
-	// update amb vector
-	// For each rover corresponding to all ambiguities in the ambiguity set, move forward one step.
 	for (auto it = _ambiguity.begin(), it_next = _ambiguity.begin(); it != _ambiguity.end(); it = it_next)
 	{
 		it_next++;
-		if (it->second->_rover_list[0] == 0)
+		auto& rover_list = it->second->_rover_list;
+		for (auto ir = rover_list.begin(); ir != rover_list.end();)
 		{
-			if (it->second->_rover_list.size() == 1)
-			{
-				int id = it->first;
-				auto iter_find = find_if(ambiguity_ids.begin(), ambiguity_ids.end(), [id](const int& a)
-					{
-						return a == id;
-					});
-				if (iter_find != ambiguity_ids.end())
-					ambiguity_ids.erase(iter_find);
-
-				_ambiguity.erase(it);
-				continue;
-			}
+			if (*ir == drop) ir = rover_list.erase(ir);
 			else
 			{
-				it->second->_rover_list.erase(it->second->_rover_list.begin());
+				if (*ir > drop) --(*ir);
+				++ir;
 			}
 		}
-
-		for (auto itor = it->second->_rover_list.begin(); itor != it->second->_rover_list.end(); itor++)
+		if (rover_list.empty())
 		{
-			*itor = *itor - 1;
+			const int id = it->first;
+			ambiguity_ids.erase(std::remove(ambiguity_ids.begin(), ambiguity_ids.end(), id),
+				ambiguity_ids.end());
+			_ambiguity.erase(it);
+			continue;
 		}
-
-
-		it->second->_start_rover_count = it->second->_rover_list.front();
+		it->second->_start_rover_count = rover_list.front();
 	}
 
 	//update sat

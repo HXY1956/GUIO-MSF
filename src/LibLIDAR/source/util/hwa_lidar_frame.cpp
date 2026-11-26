@@ -99,7 +99,7 @@ namespace hwa_lidar
     //read lidar file (format:bin)
     CloudPtr lidar_frame::readKittiBinData(const std::string &in_file)
     {
-        return readKittiBinData(in_file, nullptr, nullptr);
+        return readKittiBinData(in_file, nullptr, nullptr, nullptr);
     }
 
     //read lidar file (format:bin), optionally with a per-point time column
@@ -110,15 +110,17 @@ namespace hwa_lidar
     //        4     4    float32   y            [m]
     //        8     4    float32   z            [m]
     //       12     4    float32   intensity
-    //       16     2    uint16    ring         (read, unused downstream)
+    //       16     2    uint16    ring
     //       18     4    float32   time         [s, offset from the scan stamp]
     // The record size comes from this table - never from sizeof(struct), which
     // the compiler would pad.
     CloudPtr lidar_frame::readKittiBinData(const std::string &in_file,
                                            std::vector<double>* t_sec,
-                                           LIDAR_POINT_TIME_KIND* kind)
+                                           LIDAR_POINT_TIME_KIND* kind,
+                                           std::vector<int>* rings)
     {
         if (t_sec) t_sec->clear();
+        if (rings) rings->clear();
         if (kind) *kind = LPT_UNKNOWN;
 
         std::ifstream input(in_file.c_str(), std::ios::in | std::ios::binary);
@@ -138,9 +140,12 @@ namespace hwa_lidar
         CloudPtr pointCloudPtrTmp = std::make_shared<CloudType>();
         pointCloudPtrTmp->points.reserve((size_t)nPoints);
         if (t_sec) t_sec->reserve((size_t)nPoints);
+        if (rings) rings->reserve((size_t)nPoints);
 
         bool dense = true;
         char rec[22];
+        std::vector<uint32_t> t_u32;   // same 4 bytes read as an integer
+        t_u32.reserve((size_t)nPoints);
         for (std::streamoff i = 0; i < nPoints; i++)
         {
             input.read(rec, kRecord);
@@ -153,10 +158,12 @@ namespace hwa_lidar
             std::memcpy(&mPoint.z,         rec + 8,           4);
             std::memcpy(&mPoint.intensity, rec + 12,          4);
             uint16_t ring = 0;
-            std::memcpy(&ring,             rec + 16,          2);   // unused
-            (void)ring;
+            std::memcpy(&ring,             rec + 16,          2);
             float t_rel = 0.0f;
-            std::memcpy(&t_rel,            rec + kTimeOffset, 4);   // seconds
+            std::memcpy(&t_rel,            rec + kTimeOffset, 4);   // seconds?
+            uint32_t t_int = 0;
+            std::memcpy(&t_int,            rec + kTimeOffset, 4);   // ... or nanoseconds
+            t_u32.push_back(t_int);
 
             if (!std::isfinite(mPoint.x) || !std::isfinite(mPoint.y) ||
                 !std::isfinite(mPoint.z))
@@ -164,6 +171,7 @@ namespace hwa_lidar
 
             pointCloudPtrTmp->points.push_back(mPoint);
             if (t_sec) t_sec->push_back((double)t_rel);
+            if (rings) rings->push_back(static_cast<int>(ring));
         }
         input.close();
 
@@ -171,8 +179,39 @@ namespace hwa_lidar
         pointCloudPtrTmp->height = 1;
         pointCloudPtrTmp->is_dense = dense;
 
-        // 'time' is an offset from the scan timestamp held by the data list
-        // (file name): point_absolute = scan_timestamp + time.
+        bool time_units_ns = false;
+        if (t_sec && !t_sec->empty() && t_sec->size() == t_u32.size())
+        {
+            double fmin = t_sec->front(), fmax = t_sec->front();
+            bool f_bad = false;
+            for (double v : *t_sec)
+            {
+                if (!std::isfinite(v)) { f_bad = true; break; }
+                fmin = std::min(fmin, v);
+                fmax = std::max(fmax, v);
+            }
+
+            if (f_bad || fmax <= 1e-3)
+            {
+                double imin = 0.0, imax = 0.0;
+                bool first = true;
+                for (uint32_t v : t_u32)
+                {
+                    const double d = static_cast<double>(v);
+                    if (first) { imin = imax = d; first = false; }
+                    imin = std::min(imin, d);
+                    imax = std::max(imax, d);
+                }
+                if (!first && imax < 1e10 && (imax - imin) >= 1e2)
+                {
+                    time_units_ns = true;
+                    for (size_t i = 0; i < t_sec->size(); i++)
+                        (*t_sec)[i] = (double)t_u32[i] * 1e-9;
+                }
+            }
+        }
+
+        // 'time' is an offset from the scan timestamp held by the data list        // (file name): point_absolute = scan_timestamp + time.
         if (kind) *kind = LPT_RELATIVE;
 
         static bool once = false;
@@ -185,7 +224,9 @@ namespace hwa_lidar
                 tmin = tmax = t_sec->front();
                 for (double v : *t_sec) { tmin = std::min(tmin, v); tmax = std::max(tmax, v); }
             }
-            std::cout << "[LIDAR] bin layout: 22 B/point (x,y,z,intensity,ring,time), time @18 relative [s]"
+            std::cout << "[LIDAR] bin layout: 22 B/point (x,y,z,intensity,ring,time), time @18 "
+                      << (time_units_ns ? "uint32 nanoseconds -> [s]"
+                                        : "float32 relative [s]")
                       << "  n=" << pointCloudPtrTmp->size()
                       << " t=[" << tmin << ", " << tmax << "]" << std::endl;
         }

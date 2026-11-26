@@ -1,6 +1,7 @@
 #ifndef hwa_lidar_globalmap_h
 #define hwa_lidar_globalmap_h
 
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,16 +20,26 @@ namespace hwa_lidar
     ///               vertical surfaces (walls, facades) the other, which is
     ///               what makes object outlines pop out.  This is the default.
     ///   SEQUENCE  : rainbow over the keyframe index (shows the trajectory).
+    ///   NONE      : NO colouring at all.  The cloud is written as XYZI, i.e.
+    ///               geometry plus the return intensity, and the colour scale
+    ///               is left to the viewer (e.g. CloudCompare "Scalar field").
+    ///               This is what the LIO-SAM exporter does (XYZI PCD).
     enum MAP_COLOR_MODE
     {
         MAP_COLOR_HEIGHT = 0,
         MAP_COLOR_INTENSITY,
         MAP_COLOR_NORMAL,
-        MAP_COLOR_SEQUENCE
+        MAP_COLOR_SEQUENCE,
+        MAP_COLOR_NONE
     };
 
     MAP_COLOR_MODE str2mapcolor(const std::string& s);
     std::string mapcolor2str(MAP_COLOR_MODE m);
+
+    /// "<global_map_frame>": "ecef" (default, anchored ECEF axes) or "enu"
+    /// (local east/north/up at the same anchor, i.e. the z-up frame of
+    /// LIO-SAM's GlobalMap.pcd).
+    bool str2mapframe_enu(const std::string& s);
 
     /// Pose pair of a reference (pose graph) keyframe: the raw VIO pose and the
     /// pose after the 4DoF pose-graph correction.  The implied correction is
@@ -49,6 +60,18 @@ namespace hwa_lidar
         double output_leaf = 0.10;     ///< voxel leaf applied when saving [m]
         double min_range = 0.5;        ///< drop points closer than this [m]
         double max_range = 80.0;       ///< drop points farther than this [m]
+
+        /// Frame the saved cloud is expressed in:
+        ///   false (default) - local frame with ECEF axes, translated by the
+        ///                     anchor of the first map keyframe
+        ///                     (ECEF = pcd_point + anchor, as the PCD header
+        ///                     says).  This is the historical output.
+        ///   true            - local ENU at that same anchor: X = east,
+        ///                     Y = north, Z = UP.  This is the frame LIO-SAM's
+        ///                     GlobalMap.pcd lives in (z-up), and it is what
+        ///                     makes "colour by height" work in CloudCompare.
+        /// Setting `<lidar><global_map_frame>enu</global_map_frame>` selects it.
+        bool output_enu = false;
 
         /// Cell size [m] of the coarse ground grid used by the HEIGHT colour.
         /// Each cell keeps a low percentile of the local UP coordinate, so a
@@ -118,11 +141,14 @@ namespace hwa_lidar
         /**
          * @brief Re-derive every keyframe pose from the pose graph.
          * @param[in] pg_kfs    raw / corrected pose pairs exported by the PG
-         * @param[in] time_tol  max |dt| for matching a map kf to a PG kf
+         * @param[in] time_tol  preferred max |dt| for matching a map kf to a
+         *                      PG kf; the nearest PG kf is used when none
+         *                      falls within this tolerance
          * @return number of keyframes whose pose actually changed
          */
-        size_t updateCorrections(const std::vector<map_kf_pose>& pg_kfs,
-                                 double time_tol = 0.25);
+        size_t updateCorrections(
+            const std::vector<map_kf_pose>& pg_kfs,
+            double time_tol = std::numeric_limits<double>::max());
 
         /**
          * @brief ECEF cloud of one stored keyframe (corrected pose).
@@ -137,8 +163,25 @@ namespace hwa_lidar
         CloudRGBPtr buildGlobalCloud(bool downsample = false) const;
 
         /**
+         * @brief Merged global cloud WITHOUT any colouring.
+         *
+         * Same keyframes, same anchor offset and same hand-written voxel merge
+         * as buildGlobalCloud(), but the points come back as XYZI: geometry
+         * plus the return intensity, with no rainbow applied.  Used by the
+         * MAP_COLOR_NONE export so that the colour scale is chosen by the
+         * viewer instead (CloudCompare scalar field) - the way LIO-SAM writes
+         * its GlobalMap.pcd.
+         *
+         * @param[in] downsample  voxel-merge at max(output_leaf, store_leaf)
+         */
+        CloudPtr buildGlobalCloudRaw(bool downsample = false) const;
+
+        /**
          * @brief Merge, downsample and write the cloud to 'path'.
          * The parent directory is created when missing.
+         *
+         * MAP_COLOR_NONE writes an XYZI cloud (no rgb field at all), every
+         * other colour mode writes the rainbow-coloured XYZRGB cloud.
          */
         bool saveToFile(const std::string& path, bool downsample = true) const;
 
@@ -173,6 +216,16 @@ namespace hwa_lidar
         bool _corrected = false;
         bool _budget_warned = false;
         size_t _stored_points = 0;
+
+        /// Local-frame anchor: the ECEF position of the first stored keyframe.
+        ///
+        /// Clouds handed out for writing are expressed relative to it.  ECEF
+        /// coordinates are ~6.4e6 m, where a float32 only resolves 0.5 m
+        /// (coarser than the 0.15 m voxel leaf); storing the offset keeps the
+        /// resolution at ~1e-5 m.  The anchor is written into the PCD header,
+        /// so ECEF = file_point + anchor stays recoverable.
+        Eigen::Vector3d _anchor = Eigen::Vector3d::Zero();
+        bool _anchor_set = false;
     };
 
 }  // namespace hwa_lidar

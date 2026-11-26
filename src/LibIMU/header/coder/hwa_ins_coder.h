@@ -188,6 +188,26 @@ namespace hwa_ins
         double _freq;         /// data interval
         double t_beg;
         double t_end;
+        // 2026-09-30: near-duplicate rejection.  This data set's raw stream
+        // repeats every 200 Hz sample ~56 us later; with <Compensation
+        // Subsample="1"> each record is scaled to ONE configured sample
+        // interval (_ts), so a near-duplicate would be integrated as if it
+        // covered a full interval (2x rotation on those epochs).
+        //   _min_dt     : drop a record whose dt to the last KEPT record is
+        //                 smaller than this; default 0.5 * _ts, overridable
+        //                 with the environment variable HWA_IMU_MIN_DT_MS
+        //                 (milliseconds; 0 disables the filter).
+        //   _last_kept_t: timestamp of the last accepted record.
+        double _min_dt;
+        double _last_kept_t;
+        long   _imu_dropped;
+        // Per-record dt (2026-09-30): the increment written into `wm`/`vm` is
+        // the raw rate scaled by THIS interval, so that it matches the epoch dt
+        // (`ts = |t - t_prev|`) used by the mechanization (hwa_ins_proc.cpp:
+        // `phim = Kg*wm - eb*ts`).  With a uniform file it equals 1/freq; with
+        // a native (non-uniform) file it is the record's own spacing, which is
+        // what makes a non-interpolated raw stream usable.
+        double _dt_rec;
         bool is_first;
         UNIT_TYPE _GyroUnit; /// Gyro data Unit
         UNIT_TYPE _AcceUnit; /// Acce data Unit

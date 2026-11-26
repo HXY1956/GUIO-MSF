@@ -5,7 +5,7 @@
 
  <inputs>
   <uwb> uwb0/uwb_timeconv_tag200_ant0.csv </uwb>
-  <imu> imu0/imu_itp_200Hz_rfu_corr2.txt </imu>
+  <imu> imu0/imu_itp_200Hz_rfu.txt </imu>
   <image>  image1/camstamp.txt </image>
   <lidar> laser/timestamps.txt </lidar>
  </inputs>
@@ -32,15 +32,16 @@
 </receiver>
 
 <fgo>
-    <pixel_error> 0.4 </pixel_error>
-    <laser_cloud_error> 1.0 </laser_cloud_error>
-    <acc_n> 0.0365 </acc_n>
-    <acc_w> 0.00043 </acc_w>
-    <gyr_n> 0.00367 </gyr_n>
+    <pixel_error> 2 </pixel_error>
+    <laser_cloud_error> 0.2 </laser_cloud_error> <!-- map-plane sigma floor is max(this, feature_voxel_leaf/2) -->
+    <acc_n> 0.036543 </acc_n>
+    <acc_w> 0.000433 </acc_w>
+    <gyr_n> 0.003674 </gyr_n>
     <gyr_w> 2.66e-05 </gyr_w>
     <relative_pos_var> 0.1 </relative_pos_var>
     <relative_rot_var> 0.001 </relative_rot_var>
     <window_size> 10 </window_size>
+    <local_window> false </local_window> <!-- true: local ENU window; unsupported with GNSS -->
 </fgo>
 
 <gnss>
@@ -329,10 +330,20 @@
   <feature_selector> vins </feature_selector>
   <!-- Minimum feature distance in pixels used by the VINS-Mono mode -->
   <min_dist> 30 </min_dist>
-  <maxcnt> 350 </maxcnt>  <!-- Max Good Point In AddNewFeature() -->
+  <maxcnt> 150 </maxcnt>  <!-- Max Good Point In AddNewFeature() -->
+  <!-- VINS front-end extras.  false/false/false reproduces VINS-Mono's own
+       feature_tracker (plain KLT + F-matrix RANSAC); true re-enables the
+       IMU-aided tracking of this port. -->
+  <vins_imu_prediction> false </vins_imu_prediction>
+  <vins_two_point_ransac> false </vins_two_point_ransac>
+  <vins_flow_back> false </vins_flow_back>
   <equalize> 1 </equalize>
   <usingstereorecify> false </usingstereorecify>
-  <loop_closure> false </loop_closure>
+  <!-- loop DETECTION + 4DoF re-optimization of the pose-graph worker.  The
+       worker thread itself always runs; an active GNSS/UWB forces this OFF. -->
+  <loop_closure> true </loop_closure>
+  <min_loop_num> 25 </min_loop_num> <!-- BRIEF/PnP inliers; VINS-Mono default -->
+  <fast_relocalization> false </fast_relocalization> <!-- true: send loop matches to the VIO window -->
   <vocabulary> brief_k10L6.bin </vocabulary> <!-- DBoW2 vocabulary (VINS binary); missing -> train at runtime -->
   <brief_pattern> brief_pattern.yml </brief_pattern> <!-- BRIEF pair pattern, must match the vocabulary -->
   <!-- Feature Tracking Settings -->
@@ -355,7 +366,7 @@
   <inner_loop_max_iteration> 10 </inner_loop_max_iteration>
 
   <!-- MSCKF Settings -->
-  <minparallex> 10 </minparallex> <!-- KF Threshould In KeyFrameCheck() -->
+  <minparallex> 0 </minparallex> <!-- KF Threshould In KeyFrameCheck() -->
   <stereo> false </stereo>
   <max_cam_state_size> 10 </max_cam_state_size>
   <feature_observation_noise> 0.075 </feature_observation_noise>
@@ -409,8 +420,8 @@
   <dt_lidar_imu> 0.0 </dt_lidar_imu>
   <n_scans> 16 </n_scans>
   <window_size> 7 </window_size>
-  <use_pp> true </use_pp>
-  <use_scan> false </use_scan>
+  <use_pp> false </use_pp>                       <!-- mapping-only: point-plane factors are self-referential in the current graph -->
+  <use_scan> true </use_scan>
   <use_segmenter> false </use_segmenter>
   <use_map> false </use_map>
   <build_map> true </build_map>
@@ -430,19 +441,27 @@
     <!-- FGO lidar factors (Velodyne ring-LOAM / Livox non-repetitive) -->
   <use_lidar_factor> false </use_lidar_factor>   <!-- enable the lidar measurement factors -->
   <scan_type> velodyne </scan_type>              <!-- velodyne; livox -->
-  <max_edge> 150 </max_edge>                     <!-- kept corner features per sweep -->
-  <max_plane> 400 </max_plane>                   <!-- kept planar features per sweep -->
+  <max_edge> 0 </max_edge>                       <!-- 0 = no overall cap; LIO-SAM per-(ring,1/6 sector) quota of 20 is applied in code -->
+  <max_plane> 0 </max_plane>                     <!-- 0 = no cap; the surface cloud is "all non-edge points" voxel-downsampled (LIO-SAM) -->
   <feature_knn> 10 </feature_knn>                <!-- Livox k-NN curvature neighbourhood -->
-  <feature_voxel_leaf> 0.2 </feature_voxel_leaf> <!-- Livox spatial uniformisation [m] -->
+  <feature_voxel_leaf> 0.4 </feature_voxel_leaf> <!-- surface-cloud voxel leaf [m] = LIO-SAM odometrySurfLeafSize (0.4 outdoor / 0.2 indoor); also the Livox uniformisation leaf -->
+  <range_image_cols> 1024 </range_image_cols>    <!-- Velodyne/Ouster horizontal resolution; Ouster 1024, Velodyne typically 1800 -->
   <intensity_is_time> false </intensity_is_time> <!-- intensity column carries the sweep time -->
   <map_keyframe_size> 20 </map_keyframe_size>    <!-- local feature map keyframes -->
   <map_search_radius> 0.5 </map_search_radius>   <!-- plane / line fit search radius [m] -->
+  <map_display_period> 10 </map_display_period>  <!-- every N-th map keyframe is shown in the GLFW cloud view; 0 -> off -->
+  <lidar_deskew_max_wait> 0.5 </lidar_deskew_max_wait> <!-- max wait [s] for the pose window; a stalled window (standstill) releases the sweep after this -->
+  <lidar_proc_freq> 2 </lidar_proc_freq>          <!-- only process this many lidar sweeps per second (<=0 -> every sweep) -->
+  <lidar_debug> 0 </lidar_debug>                  <!-- 1 -> print the verbose FGO lidar diagnostics (factor dump, batch line, map checks); 0 -> quiet and faster -->
 
     <!-- FGO lidar: global mapping (keyframe slides out -> merged into the map) -->
   <global_map_output> map/global_map.pcd </global_map_output>
   <global_map_store_leaf> 0.15 </global_map_store_leaf> <!-- voxel leaf kept per keyframe [m] -->
   <global_map_leaf> 0.10 </global_map_leaf>             <!-- voxel leaf of the written cloud [m] -->
-  <global_map_color> normal </global_map_color>          <!-- height; intensity; normal; sequence -->
+  <global_map_color> none </global_map_color>          <!-- none (XYZI, no rgb -> colour it in CloudCompare); height; intensity; normal; sequence -->
+  <global_map_frame> enu </global_map_frame>           <!-- ecef (ECEF = point + anchor) | enu (X east, Y north, Z up -> CloudCompare "height") -->
+  <global_map_points> features </global_map_points>    <!-- all (full keyframe sweeps) | features (edge+plane only, like LIO-SAM's GlobalMap.pcd) -->
+  <global_map_ground_cell> 20 </global_map_ground_cell>  <!-- ground cell of the height colour [m]; <=0 -> one global cell -->
   <global_map_max_range> 80 </global_map_max_range>      <!-- range gate of the mapped points [m] -->
   <global_map_max_points> 0 </global_map_max_points>     <!-- 0 -> library default (~4e7) -->
 
@@ -566,7 +585,7 @@
 		<VIOSetting Type="OFF"/>
 	</GNSS>
 
-  <UltraWideBand Type="ON" Format="OFF/ON">
+  <UltraWideBand Type="OFF" Format="OFF/ON">
 		<AntennaLever Type="RFU" Format="RFU/FLU/FRD" X="0.01" Y="-0.273" Z="0.009" Description="m" /> 
 		<DataFormat Type="NoopLoop" Format="NoopLoop/Other" />
 		<Frequency Value ="10" Description="Hz" />
@@ -575,7 +594,7 @@
 	<Vision Type="ON" Format="OFF/ON">
 	</Vision>
 
-  <Lidar Type="ON" Format="OFF/ON">
+  <Lidar Type="OFF" Format="OFF/ON">
 	</Lidar>
 	
 	<Odometer Type="OFF" Format="OFF/ON">

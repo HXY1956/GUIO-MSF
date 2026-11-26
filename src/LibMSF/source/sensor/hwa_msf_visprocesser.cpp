@@ -2,6 +2,8 @@
 #include "hwa_set_ign.h"
 #include "hwa_base_globaltrans.h"
 
+#include <set>
+
 using namespace std;
 
 namespace hwa_msf {
@@ -70,6 +72,7 @@ namespace hwa_msf {
             }
 
             case GPU: {
+#ifdef VIS_WITH_CUDA
                 auto iter_gpu = dynamic_cast<vis_imgproc<cv::cuda::GpuMat>*>(imgproc.get());
                 if (!stereo) {
                     iter_gpu->imageGroup.first = img_t;
@@ -80,6 +83,20 @@ namespace hwa_msf {
                     iter_gpu->imageGroup.second.first.upload(cv::imread(get_curr_imgpath().img0_path, 0));
                     iter_gpu->imageGroup.second.second.upload(cv::imread(get_curr_imgpath().img1_path, 0));
                 }
+#else
+                // VIS_WITH_CUDA unset: vis_base already substituted the CPU
+                // front-end, so the image buffers are cv::Mat.
+                auto iter_cpu = dynamic_cast<vis_imgproc<cv::Mat>*>(imgproc.get());
+                if (!stereo) {
+                    iter_cpu->imageGroup.first = img_t;
+                    iter_cpu->imageGroup.second.first = cv::imread(get_curr_imgpath().img0_path, 0);
+                }
+                else {
+                    iter_cpu->imageGroup.first = img_t;
+                    iter_cpu->imageGroup.second.first = cv::imread(get_curr_imgpath().img0_path, 0);
+                    iter_cpu->imageGroup.second.second = cv::imread(get_curr_imgpath().img1_path, 0);
+                }
+#endif
                 break;
             }
             }
@@ -105,6 +122,13 @@ namespace hwa_msf {
 
         cv::Mat frame = imgproc->get_out_img();
         std::string window_name = "Cam Group " + std::to_string(cam_group_id);
+        // Create the highgui window once with WINDOW_NORMAL: imshow() alone
+        // creates it as WINDOW_AUTOSIZE, which pins the frame to the image size
+        // and makes the window non-resizable.  WINDOW_NORMAL lets the user drag
+        // the frame and scales the image into it.
+        static std::set<std::string> img_win_created;
+        if (img_win_created.insert(window_name).second)
+            cv::namedWindow(window_name, cv::WINDOW_NORMAL);
         cv::imshow(window_name, frame);
         cv::waitKey(1);
 

@@ -28,8 +28,8 @@ int hwa_vis::vis_coder::decode_data(char* buff, int sz, int& cnt, vector<string>
 
     int tmpsize = 0;
     string line;
-    string img0_path = "image1//img0//data//";
-    string img1_path = "image1//img1//data//";
+    string img0_path = "images//img0//data//";
+    string img1_path = "images//img1//data//";
 
     while ((tmpsize = base_coder::_getline(line, 0)) >= 0)
     {

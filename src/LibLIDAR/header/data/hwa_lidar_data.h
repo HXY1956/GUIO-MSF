@@ -28,12 +28,17 @@ namespace hwa_lidar
         int add_LIDAR(const double& t,const std::string& lidar_path);
 
         /**
-        * @brief load data into lidar_path according to imu_t
+        * @brief load the LiDAR frame whose (offset-corrected) time matches imu_t
         * @param[in]  imu_t                time of IMU
-        * @param[out] lidar_t            time of Lidar
+        * @param[out] lidar_t            time of the LiDAR frame expressed in the
+        *                                IMU time base (raw stamp + dt)
         * @param[out] lidar_path        path of lidar data
+        * @param[in]  dt                 LiDAR-to-IMU time offset [s], same
+        *                                convention as dt_cam0_imu: a raw stamp t
+        *                                corresponds to the IMU time t + dt
         */
-        bool load(const double& imu_t, double& lidar_t, lidarPath& lidar_path);
+        bool load(const double& imu_t, double& lidar_t, lidarPath& lidar_path,
+                  double dt = 0.0);
         
         /** 
         * @brief return lidarpath data vector size

@@ -1,5 +1,11 @@
 #ifndef hwa_vis_proc_cudafunction_h
 #define hwa_vis_proc_cudafunction_h
+
+// Whole header is CUDA-only: it is guarded so that a build with
+// VIS_WITH_CUDA unset (see the top-level CMakeLists.txt) can still include it
+// from a CPU translation unit without pulling in <cuda_runtime.h>, thrust or
+// the opencv_contrib CUDA module headers.
+#ifdef VIS_WITH_CUDA
 #include <opencv2/core/cuda.hpp>
 #include <cuda_runtime.h>
 #include <opencv2/core/cuda_types.hpp>
@@ -89,5 +95,7 @@ namespace gcuda {
     void appendDeviceVector(thrust::device_vector<T>& dst, const thrust::device_vector<T>& src, const cv::cuda::Stream& stream);
     int sum_flags(int* d_flags, int N);
 }
+
+#endif  // VIS_WITH_CUDA
 
 #endif

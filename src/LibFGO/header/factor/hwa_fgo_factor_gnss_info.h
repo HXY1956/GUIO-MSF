@@ -4,6 +4,7 @@
 #include"hwa_base_posetrans.h"
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
+#include <cstdint>
 
 using namespace hwa_base;
 
@@ -47,7 +48,7 @@ namespace hwa_fgo
 		 *
 		 * Stores GNSS factors and parameter indexing for covariance computation.
 		 */
-		void addResidualBlockInfo(GNSSResidualBlockInfo *residual_block_info, const std::map<long, std::vector<int>> &para_ids);	
+		void addResidualBlockInfo(GNSSResidualBlockInfo *residual_block_info, const std::map<std::uintptr_t, std::vector<int>> &para_ids);	
 		
 		/**
 		 * @brief Add GNSS residual block for marginalization
@@ -109,25 +110,25 @@ namespace hwa_fgo
 		 * Extracts GNSS parameter blocks to be kept (not marginalized) and updates their addresses using the provided shift mapping.
 		 * Prepares data structures for GNSS prior factor construction in subsequent optimization.
 		 */
-		std::vector<double *> getParameterBlocks(std::unordered_map<long, double *> &addr_shift);		
+		std::vector<double *> getParameterBlocks(std::unordered_map<std::uintptr_t, double *> &addr_shift);		
 		/// manager the  factors 
 		/// Combine all factor's jacobians and residuals into a large matrix
 		std::vector<GNSSResidualBlockInfo *> factors;
 		//gnss_amb_manager* amb_manager = nullptr;  // 指向外部模糊度管理器
 		int m = 0, n = 0;			
-		//std::unordered_map<long, int> parameter_block_size;   /// Store all parameter addresses and sizes	总的变量块
+		//std::unordered_map<std::uintptr_t, int> parameter_block_size;   /// Store all parameter addresses and sizes	总的变量块
 		int sum_block_size = 0;
-		//std::unordered_map<long, int> parameter_block_idx;    /// parameter index in Jacobians要被丢弃的变量块
-		//std::unordered_map<long, double *> parameter_block_data;
-		std::map<long, int> parameter_block_size;
-		std::map<long, int> parameter_block_idx;
-		std::map<long, double*> parameter_block_data;
+		//std::unordered_map<std::uintptr_t, int> parameter_block_idx;    /// parameter index in Jacobians要被丢弃的变量块
+		//std::unordered_map<std::uintptr_t, double *> parameter_block_data;
+		std::map<std::uintptr_t, int> parameter_block_size;
+		std::map<std::uintptr_t, int> parameter_block_idx;
+		std::map<std::uintptr_t, double*> parameter_block_data;
 		std::vector<int> keep_block_size;						/// global size
 		std::vector<int> keep_block_idx;						/// local size
 		std::vector<double *> keep_block_data;
 		int n_size = 0;
 		int para_size = 0;
-		std::vector<std::map<long, std::vector<int>>> para_index;       ///for reconstruct jacobian 	
+		std::vector<std::map<std::uintptr_t, std::vector<int>>> para_index;       ///for reconstruct jacobian 	
 		/// final residuals and jacobians 
 		Matrix linearized_jacobians;
 		Vector linearized_residuals;

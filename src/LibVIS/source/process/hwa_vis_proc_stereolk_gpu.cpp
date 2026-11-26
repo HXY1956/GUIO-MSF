@@ -141,7 +141,7 @@ bool hwa_vis::vis_stereo_lk_gpu::stereoMatch(cv::cuda::GpuMat& pts0, cv::cuda::G
     undistortPoints(pts0, _cam0_intrinsics, _cam0_distortion_model,
         _cam0_distortion_coeffs, cam0_points_undistorted,
         _R_cam0_cam1);
-    pts1 = distortPoints(cam0_points_undistorted, _cam1_intrinsics,
+    pts1 = this->distortPoints(cam0_points_undistorted, _cam1_intrinsics,
         _cam1_distortion_model, _cam1_distortion_coeffs);
 
     {
@@ -159,7 +159,7 @@ bool hwa_vis::vis_stereo_lk_gpu::stereoMatch(cv::cuda::GpuMat& pts0, cv::cuda::G
     cv::Matx33d E = t_cam0_cam1_hat * _R_cam0_cam1;
 
     cv::cuda::GpuMat cam1_points_undistorted;
-    undistortPoints(
+    this->undistortPoints(
         pts1, _cam1_intrinsics, _cam1_distortion_model,
         _cam1_distortion_coeffs, cam1_points_undistorted);
     double norm_pixel_unit = 4.0 / (
@@ -182,7 +182,7 @@ bool hwa_vis::vis_stereo_lk_gpu::stereoMatch()
     undistortPoints(d_currPts0, _cam0_intrinsics, _cam0_distortion_model,
         _cam0_distortion_coeffs, cam0_points_undistorted,
         _R_cam0_cam1);
-    d_currPts1 = distortPoints(cam0_points_undistorted, _cam1_intrinsics,
+    d_currPts1 = this->distortPoints(cam0_points_undistorted, _cam1_intrinsics,
         _cam1_distortion_model, _cam1_distortion_coeffs);
 
     {
@@ -351,16 +351,16 @@ void hwa_vis::vis_stereo_lk_gpu::publish()
     Points curr_cam1_points_undistorted(0);
     Points prev_cam0_points_undistorted(0);
     Points prev_cam1_points_undistorted(0);
-    undistortPoints(
+    this->undistortPoints(
         d_currPts0, _cam0_intrinsics, _cam0_distortion_model,
         _cam0_distortion_coeffs, curr_cam0_points_undistorted);
-    undistortPoints(
+    this->undistortPoints(
         d_currPts1, _cam1_intrinsics, _cam1_distortion_model,
         _cam1_distortion_coeffs, curr_cam1_points_undistorted);
-    undistortPoints(
+    this->undistortPoints(
         d_prevPts0, _cam0_intrinsics, _cam0_distortion_model,
         _cam0_distortion_coeffs, prev_cam0_points_undistorted);
-    undistortPoints(
+    this->undistortPoints(
         d_prevPts1, _cam1_intrinsics, _cam1_distortion_model,
         _cam1_distortion_coeffs, prev_cam1_points_undistorted);
 
@@ -444,10 +444,10 @@ void hwa_vis::vis_stereo_lk_gpu::twoPointRansac(
 
     Points pts1_undistorted(pts1.cols);
     Points pts2_undistorted(pts2.cols);
-    undistortPoints(
+    this->undistortPoints(
         pts1, intrinsics, distortion_model,
         distortion_coeffs, pts1_undistorted);
-    undistortPoints(
+    this->undistortPoints(
         pts2, intrinsics, distortion_model,
         distortion_coeffs, pts2_undistorted);
     

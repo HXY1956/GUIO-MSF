@@ -18,6 +18,14 @@ n_id(0)
         int tmp = set->min_dist(cam_group_id);
         if (tmp > 0)
             vins_min_dist = tmp;
+
+        // VINS front-end extras, configurable per cam_group in the XML
+        // (<vins_flow_back>, <vins_imu_prediction>, <vins_two_point_ransac>).
+        // All three default to false, i.e. VINS-Mono's own feature_tracker
+        // behaviour (plain KLT -> F-matrix RANSAC -> setMask).
+        flow_back = set->vins_flow_back(cam_group_id);
+        use_imu_prediction = set->vins_imu_prediction(cam_group_id);
+        use_two_point_ransac = set->vins_two_point_ransac(cam_group_id);
     }
 }
 
@@ -27,7 +35,7 @@ PointCloud vis_mono_vins_cpu::ProcessBatch()
     ONE_FRAME _img_msg;
     _img_msg.t = cur_img_path.t;
     _img_msg.img0 = make_shared<cv::Mat>(_img0);
-    cur_img = *(_img_msg.img0);
+    cur_img = (_img_msg.img0)->clone();
 
     curr_img_msg = _img_msg;
 
@@ -80,6 +88,17 @@ PointCloud vis_mono_vins_cpu::ProcessBatch()
     prev_pts = cur_pts;
     prev_time = cur_time;
     prev_ids = cur_ids;
+
+    // Feature-count trace: every 100th frame (was two lines per frame).
+    {
+        static int size_diag_cnt = 0;
+        if ((++size_diag_cnt % 100) == 1)
+        {
+        std::cout << "prev_pts_size: " << prev_pts.size() << " cur_pts_size: " << cur_pts.size() << std::endl;
+        std::cout << "prev_ids_size: " << prev_ids.size() << " cur_ids_size: " << cur_ids.size() << std::endl;
+        }
+    }
+
 	prev_img_msg = curr_img_msg;
 
     return _pointCloud;
@@ -163,12 +182,6 @@ void vis_mono_vins_cpu::setMask()
 void vis_mono_vins_cpu::addnewFeatures()
 {
     setMask();
-    //printf("[VINS-frontend] candidates: %d; track: %d; two_ransac: %d; cv_ransac: %d; ransac: %d/%d=%f; after_ransac: %d; mask: %d; max_cnt: %d; min_dist: %d\n",
-    //    before_tracking, after_tracking, after_twopoint_ransac,
-    //    after_ransac, after_ransac, after_tracking,
-    //    static_cast<double>(after_ransac) /
-    //    (static_cast<double>(before_tracking) + 1e-5), after_ransac, after_setmask, max_cnt, vins_min_dist);
-    //cout << "==================================" << endl;
 
     int n_max_cnt = max_cnt - static_cast<int>(cur_pts.size());
     if (n_max_cnt > 0)
@@ -208,19 +221,24 @@ void vis_mono_vins_cpu::rejectWithF()
         undistortPoints(
             cur_pts, _cam0_intrinsics, _cam0_distortion_model,
             _cam0_distortion_coeffs, un_cur_pts);
+        const double FOCAL = _cam0_intrinsics[0];
+        for (size_t i = 0; i < un_cur_pts.size(); ++i)
+        {
+            un_prev_pts[i].x = static_cast<float>(FOCAL * un_prev_pts[i].x + col / 2.0);
+            un_prev_pts[i].y = static_cast<float>(FOCAL * un_prev_pts[i].y + row / 2.0);
+            un_cur_pts[i].x = static_cast<float>(FOCAL * un_cur_pts[i].x + col / 2.0);
+            un_cur_pts[i].y = static_cast<float>(FOCAL * un_cur_pts[i].y + row / 2.0);
+        }
 
         vector<uchar> status;
-        cv::findFundamentalMat(prev_pts, cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
+        cv::findFundamentalMat(un_prev_pts, un_cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
         _reduceVector(prev_pts, status);
-        _reduceVector(cur_pts, status);
-
         _reduceVector(prev_ids, status);
+        _reduceVector(cur_pts, status);
         _reduceVector(cur_ids, status);
         _reduceVector(track_cnt, status);
 
         after_ransac = cur_pts.size();
-
-
     }
 }
 
@@ -230,51 +248,6 @@ double vis_mono_vins_cpu::distance(cv::Point2f& pt1, cv::Point2f& pt2)
     double dy = pt1.y - pt2.y;
     return sqrt(dx * dx + dy * dy);
 }
-
-void vis_mono_vins_cpu::undistortPoints(
-    const vector<cv::Point2f>& pts_in,
-    const cv::Vec4d& intrinsics,
-    const string& distortion_model,
-    const cv::Vec4d& distortion_coeffs,
-    vector<cv::Point2f>& pts_out,
-    const cv::Matx33d& rectification_matrix,
-    const cv::Vec4d& new_intrinsics)
-{
-
-    if (pts_in.size() == 0)
-        return;
-
-    const cv::Matx33d K(
-        intrinsics[0], 0.0, intrinsics[2],
-        0.0, intrinsics[1], intrinsics[3],
-        0.0, 0.0, 1.0);
-
-    const cv::Matx33d K_new(
-        new_intrinsics[0], 0.0, new_intrinsics[2],
-        0.0, new_intrinsics[1], new_intrinsics[3],
-        0.0, 0.0, 1.0);
-
-
-    if (distortion_model == "radtan")
-    {
-        cv::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    else if (distortion_model == "equidistant")
-    {
-        cv::fisheye::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    else
-    {
-        printf("The model %s is unrecognized, use radtan instead...",
-            distortion_model.c_str());
-        cv::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    return;
-}
-
 void vis_mono_vins_cpu::integrateImuData(cv::Matx33f& cam0_R_p_c)
 {
     auto begin_iter = _vecimu.begin();
@@ -362,23 +335,25 @@ void vis_mono_vins_cpu::predictFeatureTracking(
 
 void vis_mono_vins_cpu::trackFeatures()
 {
-    Matx33f cam0_R_p_c;
+    Matx33f cam0_R_p_c = Matx33f::eye();
 
-    integrateImuData(cam0_R_p_c);
+    if (use_imu_prediction || use_two_point_ransac)
+        integrateImuData(cam0_R_p_c);
 
-    predictFeatureTracking(prev_pts,
-        cam0_R_p_c, _cam0_intrinsics, cur_pts);
+    if (use_imu_prediction)
+        predictFeatureTracking(prev_pts, cam0_R_p_c, _cam0_intrinsics, cur_pts);
+    else
+        cur_pts = prev_pts;      // VINS-Mono: plain KLT from the previous points
 
     before_tracking = prev_pts.size();
-    //这个之后放在track里面,并且加入imu预测部分，不过可以放在后续
+
     vector<uchar> status;
     vector<float> err;
 
-    cv::calcOpticalFlowPyrLK(prev_img, cur_img, prev_pts, cur_pts, status, err, cv::Size(21, 21), 3,
-        cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01), cv::OPTFLOW_USE_INITIAL_FLOW);
-    //  cv::calcOpticalFlowPyrLK(cur_img, prev_img, cur_pts, reverse_pts, reverse_status, err, cv::Size(21, 21), 1,
-    //    cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01), cv::OPTFLOW_USE_INITIAL_FLOW);
-    // reverse check
+    cv::calcOpticalFlowPyrLK(prev_img, cur_img, prev_pts, cur_pts, status, err, cv::Size(21, 21), 3 
+        , cv::TermCriteria(cv::TermCriteria::COUNT + cv::TermCriteria::EPS, 30, 0.01)
+        , use_imu_prediction ? cv::OPTFLOW_USE_INITIAL_FLOW : 0 );
+
     if (flow_back)
     {
         vector<uchar> reverse_status;
@@ -410,29 +385,29 @@ void vis_mono_vins_cpu::trackFeatures()
     //std::cout << "[VINS-frontend] before_tracking: " << before_tracking
     //    << "\n[VINS-frontend] after_tracking: " << after_tracking << std::endl;
 
-    vector<int> cam0_ransac_inliers(0);
-    twoPointRansac(prev_pts, cur_pts,
-        cam0_R_p_c, _cam0_intrinsics, _cam0_distortion_model,
-        _cam0_distortion_coeffs, ransac_threshold,
-        0.99, cam0_ransac_inliers);
+    if (use_two_point_ransac)
+    {
+        vector<int> cam0_ransac_inliers(0);
+        twoPointRansac(prev_pts, cur_pts,
+            cam0_R_p_c, _cam0_intrinsics, _cam0_distortion_model,
+            _cam0_distortion_coeffs, ransac_threshold,
+            0.99, cam0_ransac_inliers);
 
-    status.clear();
-    for(int i = 0; i < cam0_ransac_inliers.size(); i++)
-        status.push_back(cam0_ransac_inliers[i]);
+        status.clear();
+        for (int i = 0; i < cam0_ransac_inliers.size(); i++)
+            status.push_back(cam0_ransac_inliers[i]);
 
-    _reduceVector(prev_pts, status);
-    _reduceVector(cur_pts, status);
-    _reduceVector(prev_ids, status);
-    _reduceVector(cur_ids, status);
-    _reduceVector(track_cnt, status);
+        _reduceVector(prev_pts, status);
+        _reduceVector(cur_pts, status);
+        _reduceVector(prev_ids, status);
+        _reduceVector(cur_ids, status);
+        _reduceVector(track_cnt, status);
+    }
     after_twopoint_ransac = cur_pts.size();
     //cout << "after_twopoint_tracking:" << after_twopoint_ransac << endl;
 
     vector<Point2f> curr_cam0_points_undistorted;
     vector<Point2f> prev_cam0_points_undistorted;
-
-    //std::cout << "[VINS-frontend] after_ransac: " << after_twopoint_ransac << std::endl;
-
 
     undistortPoints(
         cur_pts, _cam0_intrinsics, _cam0_distortion_model,
@@ -489,8 +464,6 @@ void vis_mono_vins_cpu::twoPointRansac(
     const double& success_probability,
     vector<int>& inlier_markers)
 {
-
-
     if (pts1.size() != pts2.size())
         printf("Sets of different size (%d and %d) are used...\n",
             pts1.size(), pts2.size());
@@ -515,8 +488,6 @@ void vis_mono_vins_cpu::twoPointRansac(
     undistortPoints(
         pts2, intrinsics, distortion_model,
         distortion_coeffs, pts2_undistorted);
-
-
 
     for (auto& pt : pts1_undistorted)
     {
@@ -746,12 +717,12 @@ void vis_mono_vins_cpu::drawFeatures()
     Scalar tracked(0, 255, 0);
     Scalar new_feature(0, 255, 255);
 
-
-    int img_height = cur_img.rows;
-    int img_width = cur_img.cols;
+    cv::Mat tmp_img = *curr_img_msg.img0;
+    int img_height = tmp_img.rows;
+    int img_width = tmp_img.cols;
     out_img = std::make_shared<cv::Mat>(img_height, img_width, CV_8UC3);
 
-    cv::cvtColor(cur_img, *out_img, cv::COLOR_GRAY2BGR);
+    cv::cvtColor(tmp_img, *out_img, cv::COLOR_GRAY2BGR);
 
     map<long long int, Point2f> prev_cam0_points;
     assert(prev_ids.size() == prev_pts.size());
@@ -781,7 +752,7 @@ void vis_mono_vins_cpu::drawFeatures()
             cv::Point2f cur_pt0 = cur_cam0_points[id];
 
 
-            circle(*out_img, cur_pt0, 3, tracked, -1);
+            circle(*out_img, cur_pt0, 2, tracked, 2);
             line(*out_img, prev_pt0, cur_pt0, tracked, 1);
 
             prev_cam0_points.erase(id);
@@ -790,17 +761,24 @@ void vis_mono_vins_cpu::drawFeatures()
         }
     }
 
-
     for (const auto& new_cam0_point : cur_cam0_points)
     {
         cv::Point2f pt0 = new_cam0_point.second;
-        circle(*out_img, pt0, 3, new_feature, -1);
+        circle(*out_img, pt0, 2, new_feature, 2);
+    }
+
+    for (int i = 0; i < cur_pts.size(); i++)
+    {
+        cv::Point2f pt0 = cur_pts[i];
+
+        double len = std::min(1.0, 1.0 * track_cnt[i] / 20.0);
+
+        circle(*out_img, pt0, 2,
+            cv::Scalar(255 * (1 - len), 0, 255 * len), 2);
     }
 
     cv::resize(*out_img, *out_img, out_img->size());
-    cv::resize(*out_img, *out_img, cv::Size(out_img->cols / 2.0, out_img->rows / 2.0));
-    //imshow(string("Feature: cam_group_") + to_string(_cam_group_id), *out_img);
-    //waitKey(1);
+
     return;
 }
 
@@ -824,6 +802,7 @@ void vis_mono_vins_cpu::publish()
         feature_msg.id = cur_ids[i];
         feature_msg.cam0_point = curr_cam0_points_undistorted[i];
         feature_msg.velocity = cur_velocities[i];
+        feature_msg.lifetime = track_cnt[i];
         _pointCloud.features.push_back(feature_msg);
     }
     return;

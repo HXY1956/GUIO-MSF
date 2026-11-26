@@ -348,6 +348,8 @@
   <num_of_cam> 1 </num_of_cam>
   <processer> cpu </processer> <!-- cpu; gpu -->
   <gstpath> \\?\usb#vid_15aa&pid_1555&mi_00#6&2558686a&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global </gstpath>
+  <min_loop_num> 25 </min_loop_num> <!-- BRIEF/PnP inliers; VINS-Mono default -->
+  <fast_relocalization> false </fast_relocalization> <!-- true: send loop matches to the VIO window -->
   <!-- Extra-Param Settings -->
   <estimate_extrinsic> false </estimate_extrinsic>
   <estimate_t> false </estimate_t>

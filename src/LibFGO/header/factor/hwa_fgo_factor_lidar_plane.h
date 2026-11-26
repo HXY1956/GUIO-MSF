@@ -3,12 +3,29 @@
 
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
+#include <iomanip>
+#include <iostream>
 #include "hwa_base_posetrans.h"
 
 using namespace hwa_base;
 
 namespace hwa_fgo
 {
+    /**
+     * @brief Runtime switch for the verbose lidar diagnostics.
+     *
+     * It is driven by <lidar><lidar_debug>, which lidarprocesser reads
+     * once at construction.  With it off the point-to-plane and
+     * point-to-line factors stay silent, so neither a Ceres iteration
+     * nor the marginalization pass (which re-evaluates every factor)
+     * drowns the console.
+     */
+    inline bool& lidar_debug_enabled()
+    {
+        static bool enabled = false;
+        return enabled;
+    }
+
     /**
      * @brief Point-to-plane lidar factor attached to a sliding-window node.
      *
@@ -20,7 +37,7 @@ namespace hwa_fgo
      * frame:
      *   p_body = R_bl * p_lidar + t_bl
      * which matches the project convention where <R_lidar_imu> is the rotation
-     * from the IMU body frame to the lidar frame (R_bl = R_lidar_imu^T) and
+     * from the lidar frame to the IMU body frame (R_bl = R_lidar_imu) and
      * <t_lidar_imu> is the lidar origin expressed in the body frame.
      *
      * Measurement:  the surf (planar) feature point, already motion
@@ -74,19 +91,52 @@ namespace hwa_fgo
 
             residuals[0] = w_ * (n_w_.dot(p_w) - d_w_);
 
+            //if (lidar_debug_enabled())
+            //{
+            //    const double dist = n_w_.dot(p_w) - d_w_;
+            //    std::cout << "\n========== PlaneFactor::Evaluate ==========\n";
+            //    std::cout << std::fixed << std::setprecision(6);
+            //    std::cout << "[params[0] Pose]\n";
+            //    std::cout << "  P    = " << P.transpose() << "\n";
+            //    std::cout << "  Q    = " << Q.coeffs().transpose() << "  (x,y,z,w)\n";
+            //    std::cout << "  R_eb =\n" << R_eb << "\n";
+            //    std::cout << "[params[1] Extrinsic]\n";
+            //    std::cout << "  t_bl = " << t_bl.transpose() << "\n";
+            //    std::cout << "  Q_bl = " << Q_bl.coeffs().transpose() << "  (x,y,z,w)\n";
+            //    std::cout << "  R_bl =\n" << R_bl << "\n";
+            //    std::cout << "[Intermediate]\n";
+            //    std::cout << "  p_l_ = " << p_l_.transpose() << "\n";
+            //    std::cout << "  p_b  = " << p_b.transpose() << "\n";
+            //    std::cout << "  p_w  = " << p_w.transpose() << "\n";
+            //    std::cout << "[Plane]\n";
+            //    std::cout << "  n_w_ = " << n_w_.transpose() << "\n";
+            //    std::cout << "  d_w_ = " << d_w_ << "\n";
+            //    std::cout << "  w_   = " << w_ << "\n";
+            //    std::cout << "[Residual]\n";
+            //    std::cout << "  n_w.p_w - d_w = " << dist << "\n";
+            //    std::cout << "  residuals[0]  = " << residuals[0] << "\n";
+            //}
+
             if (jacobians)
             {
                 const Eigen::RowVector3d a = n_w_.transpose() * R_eb;
+                //if (lidar_debug_enabled())
+                //{
+                //    std::cout << "[Jacobian Aux]\n";
+                //    std::cout << "  a = n_w^T * R_eb = " << a << "\n";
+                //}
 
                 if (jacobians[0])
                 {
                     Eigen::Map<Eigen::Matrix<double, 1, 7, Eigen::RowMajor>>
                         j_pose(jacobians[0]);
                     j_pose.setZero();
-
                     j_pose.block<1, 3>(0, 0) = w_ * n_w_.transpose();
                     j_pose.block<1, 3>(0, 3) =
                         -w_ * a * base_att_trans::skewSymmetric(p_b);
+
+                    //if (lidar_debug_enabled())
+                    //    std::cout << "  j_pose (1x7) = " << j_pose << "\n";
                 }
 
                 if (jacobians[1])
@@ -94,12 +144,16 @@ namespace hwa_fgo
                     Eigen::Map<Eigen::Matrix<double, 1, 7, Eigen::RowMajor>>
                         j_ex(jacobians[1]);
                     j_ex.setZero();
-
                     j_ex.block<1, 3>(0, 0) = w_ * a;
                     j_ex.block<1, 3>(0, 3) =
                         -w_ * a * R_bl * base_att_trans::skewSymmetric(p_l_);
+
+                    //if (lidar_debug_enabled())
+                    //    std::cout << "  j_ex   (1x7) = " << j_ex << "\n";
                 }
             }
+            //if (lidar_debug_enabled())
+            //    std::cout << "===========================================\n";
 
             return true;
         }

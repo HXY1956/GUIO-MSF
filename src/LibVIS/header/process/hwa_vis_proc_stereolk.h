@@ -5,12 +5,15 @@
 #include "hwa_vis_proc_utility.h"
 #include "hwa_vis_proc_imgproc.h"
 #include "hwa_base_TimeCost.h"
+#ifdef VIS_WITH_CUDA
 #include "hwa_vis_proc_CudaFunction.h"
+#endif
 #include "hwa_base_eigendef.h"
 
 using namespace hwa_base;
 
 namespace hwa_vis {
+#ifdef VIS_WITH_CUDA
     class vis_stereo_lk_gpu : public vis_imgproc<cv::cuda::GpuMat>
     {
     using Points = std::vector<cv::Point2f>;
@@ -149,13 +152,7 @@ namespace hwa_vis {
 
         cv::Matx33d _R_cam0_cam1;
         cv::Vec3d _t_cam0_cam1;
-        cv::Matx33d _R_cam0_imu;
-        cv::Vec3d _t_cam0_imu;
         cv::Matx33d _R_cam1_imu;
-
-        std::string _cam0_distortion_model;
-        cv::Vec4d _cam0_intrinsics;
-        cv::Vec4d _cam0_distortion_coeffs;
 
         std::string _cam1_distortion_model;
         cv::Vec4d _cam1_intrinsics;
@@ -205,6 +202,8 @@ namespace hwa_vis {
 
     };
 
+#endif  // VIS_WITH_CUDA
+
     class vis_stereo_lk_cpu : public vis_imgproc<cv::Mat>
     {
     public:
@@ -252,21 +251,6 @@ namespace hwa_vis {
         void addNewFeatures();
 
         void pruneGridFeatures();
-
-        std::vector<cv::Point2f> distortPoints(
-            const std::vector<cv::Point2f>& pts_in,
-            const cv::Vec4d& intrinsics,
-            const std::string& distortion_model,
-            const cv::Vec4d& distortion_coeffs);
-
-        void undistortPoints(
-            const std::vector<cv::Point2f>& pts_in,
-            const cv::Vec4d& intrinsics,
-            const std::string& distortion_model,
-            const cv::Vec4d& distortion_coeffs,
-            std::vector<cv::Point2f>& pts_out,
-            const cv::Matx33d& rectification_matrix = cv::Matx33d::eye(),
-            const cv::Vec4d& new_intrinsics = cv::Vec4d(1, 1, 0, 0));
 
         static bool featureCompareByResponse(
             const FeaturePoint& f1,
@@ -321,13 +305,7 @@ namespace hwa_vis {
         /* some parameter in parent class ,but form from eigen to cv */
         cv::Matx33d _R_cam0_cam1;
         cv::Vec3d _t_cam0_cam1;
-        cv::Matx33d _R_cam0_imu;
-        cv::Vec3d _t_cam0_imu;
         cv::Matx33d _R_cam1_imu;
-
-        std::string _cam0_distortion_model;
-        cv::Vec4d _cam0_intrinsics;
-        cv::Vec4d _cam0_distortion_coeffs;
 
         std::string _cam1_distortion_model;
         cv::Vec4d _cam1_intrinsics;
@@ -406,21 +384,6 @@ namespace hwa_vis {
 
         void pruneGridFeatures();
 
-        std::vector<cv::Point2f> distortPoints(
-            const std::vector<cv::Point2f>& pts_in,
-            const cv::Vec4d& intrinsics,
-            const std::string& distortion_model,
-            const cv::Vec4d& distortion_coeffs);
-
-        void undistortPoints(
-            const std::vector<cv::Point2f>& pts_in,
-            const cv::Vec4d& intrinsics,
-            const std::string& distortion_model,
-            const cv::Vec4d& distortion_coeffs,
-            std::vector<cv::Point2f>& pts_out,
-            const cv::Matx33d& rectification_matrix = cv::Matx33d::eye(),
-            const cv::Vec4d& new_intrinsics = cv::Vec4d(1, 1, 0, 0));
-
         static bool featureCompareByResponse(
             const FeaturePoint& f1,
             const FeaturePoint& f2);
@@ -477,13 +440,7 @@ namespace hwa_vis {
         /* some parameter in parent class, but form from eigen to cv */
         cv::Matx33d _R_cam0_cam1;
         cv::Vec3d _t_cam0_cam1;
-        cv::Matx33d _R_cam0_imu;
-        cv::Vec3d _t_cam0_imu;
         cv::Matx33d _R_cam1_imu;
-
-        std::string _cam0_distortion_model;
-        cv::Vec4d _cam0_intrinsics;
-        cv::Vec4d _cam0_distortion_coeffs;
 
         std::string _cam1_distortion_model;
         cv::Vec4d _cam1_intrinsics;

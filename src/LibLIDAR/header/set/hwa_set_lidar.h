@@ -209,6 +209,9 @@ namespace hwa_set
         /** @brief voxel leaf used to spread the Livox features [m] */
         double feature_voxel_leaf();
 
+        /** @brief Velodyne/Ouster horizontal resolution of the range image */
+        int range_image_cols();
+
         /** @brief whether the intensity column carries the point sweep time */
         bool intensity_is_time();
 
@@ -220,6 +223,15 @@ namespace hwa_set
 
         /** @brief enable rigid lidar measurement factors in the FGO */
         bool use_lidar_factor();
+
+        /**
+        * @brief verbose debug output of the FGO lidar path
+        * @return bool        true  -> print the per-evaluate dump of the lidar
+        *                             factors and the per-epoch / per-keyframe
+        *                             diagnostics of the lidar processor
+        *                     false -> stay quiet (default, much faster)
+        */
+        bool lidar_debug();
 
         /* ---------- FGO lidar: global mapping ---------- */
         /** @brief output path of the merged global point cloud */
@@ -234,6 +246,12 @@ namespace hwa_set
         /** @brief colour mode: height; intensity; normal; sequence */
         std::string global_map_color();
 
+        /** @brief output frame of the saved map: ecef (default) or enu (z-up) */
+        std::string global_map_frame();
+
+        /** @brief point set of the saved map: all (default) or features */
+        std::string global_map_points();
+
         /** @brief cell size of the ground grid used by the height colour [m] */
         double global_map_ground_cell();
 
@@ -242,6 +260,7 @@ namespace hwa_set
 
         /** @brief max wait [s] for the pose window before a sweep is deskewed anyway */
         double lidar_deskew_max_wait();
+
 
         /** @brief processing rate limit of the lidar sweeps [Hz]; <=0 -> all */
         double lidar_proc_freq();

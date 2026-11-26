@@ -21,23 +21,6 @@
 
 namespace hwa_fgo
 {
-    // ================================================================
-    // Absolute-frame alignment support (VIO_FIRST)
-    //
-    // The pure-VIO initialization leaves the sliding window in the
-    // INS/ECEF-like frame used by the mechanization: roll/pitch are
-    // gravity aligned, but the yaw still carries whatever heading the
-    // initial attitude had, and the origin carries the initial position
-    // error.  To close that gap we accumulate, over a horizon much longer
-    // than the sliding window itself,
-    //   - the VIO window node snapshots (pose + the IMU pre-integration
-    //     that covers the interval ending at the node), and
-    //   - the absolute position track produced by the UWB solver (indoor)
-    //     or by the GNSS PVT filter (outdoor).
-    // The VIO trajectory is then re-integrated (interpolated) onto the
-    // absolute epochs and the resulting 4-DOF (yaw + translation)
-    // transform is applied to the whole window.
-    // ================================================================
     enum ABS_ALIGN_SRC
     {
         ABS_ALIGN_NONE = 0,   ///< no absolute sensor -> keep VIO-only behaviour
@@ -104,6 +87,9 @@ namespace hwa_fgo
         std::unique_ptr<nhcprocesser> nhcworker = nullptr;
         std::vector<baseprocesser*> all_workers;
         size_t _lidar_map_pg_version = 0;   ///< pose-graph version last synced
+        /// Last time the GLFW preview cloud was re-emitted after a correction
+        /// [s, INS time base]; -1 before the first one.  Throttles the re-upload.
+        double _lidar_map_display_t = -1.0;
 
     protected:
 
@@ -117,6 +103,17 @@ namespace hwa_fgo
         bool UseZupt;
         bool UseHgt;
         base_log _spdlog;
+
+        /// Absolute source the POSE GRAPH may use, decided exactly like
+        /// initial_alignment::_abs_src (indoor + UWB / outdoor + GNSS) but
+        /// independent of the initialization strategy.  ABS_ALIGN_NONE means
+        /// "no absolute position is fed into the 4DoF pose graph": the pose graph
+        /// then runs on odometry + loop edges only, exactly as before.
+        ABS_ALIGN_SRC _abs_src_for_factors = ABS_ALIGN_NONE;
+
+        /// Sample the absolute position of epoch 't' for the pose graph.
+        /// False when no absolute source is active or that epoch has no fix.
+        bool _sampleAbsolutePosition(double t, Eigen::Vector3d& pos, double& sigma);
 
     protected:
 
@@ -146,8 +143,8 @@ namespace hwa_fgo
         bool gnssOutlierLoop(bool high_effort);
         bool solveProblem(bool high_effort = false);
         void uwbPosteriorOptimization();
-        bool optimization(bool high_effort);
-        void marginalizaiton();
+        bool optimization(bool high_effort = false);
+        bool marginalizaiton();
         void slide_window();
 
         bool _factorsEnabled(baseprocesser* worker)
@@ -156,12 +153,6 @@ namespace hwa_fgo
                 return false;
             return true;
         }
-        bool new_node() {
-            return baseworker.new_node_inserted();
-        }
-        void reset() {
-            baseworker.reset_status();
-        }
         bool _time_to_margin() {
             return baseworker._time_to_margin();
         }
@@ -169,7 +160,12 @@ namespace hwa_fgo
         fgo_info* _info() const { return baseworker.info(); }
         /// Re-merge the lidar global map with the latest pose-graph poses.
         void _syncLidarMapFromPoseGraph(bool force = false);
-        void _feedBack();
+        /// Push the visual 3D landmark map (the features the last nonlinear
+        /// optimization declared valid, solver_flag == 1) to the GLFW preview.
+        /// When the pose graph re-optimized the history, the complete corrected
+        /// landmark set is re-sent instead, so the already drawn points move.
+        void _updateVisualFeatureMapView();
+        void feed_back();
 
         // ---- measurement dispatch ---------------------------------------
         void _processMeasTypes();
@@ -233,7 +229,9 @@ namespace hwa_fgo
 		bool _anchor_aligned = false;   
         int first_window_solves = 0;
         int max_align_iterations = 20;
-        static const int kInsFirstMinWindowSolves = 2;   // converged windows
+        // Windows that produced a usable solution (Ceres CONVERGENCE or
+        // NO_CONVERGENCE-with-max-iterations; see solverProducedSolution()).
+        static const int kInsFirstMinWindowSolves = 2;
         static const int kInsFirstMinAbsNodes = 6;       // GNSS/UWB nodes in window
 
         // ---- VIO_FIRST absolute-frame alignment state -------------------

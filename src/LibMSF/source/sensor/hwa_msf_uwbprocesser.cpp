@@ -132,11 +132,7 @@ namespace hwa_msf{
         {
             anchorname.push_back(base_info.find(it->first)->first);
 
-            if (_outfile["position"].is_open()) {
-                _outfile["position"] << TimeStamp.sod() << " " << base_info.find(it->first)->first << " " << it->second.range << " " << std::setiosflags(std::ios::fixed) << std::setprecision(4) << pos_uwb_ecef.transpose();
-                _outfile["position"] << std::setiosflags(std::ios::fixed) << std::setprecision(4) << " "
-                    << pow(meas_range_std * sqrt(pow(10.0, -(it->second.SNR) / 10.0)), 2) << std::endl;
-            }
+c
             else {
                 std::cerr << "Unable to open file" << std::endl;
             }

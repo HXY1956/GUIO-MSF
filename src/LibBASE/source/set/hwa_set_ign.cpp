@@ -5,6 +5,39 @@ using namespace hwa_base;
 using namespace std;
 
 namespace hwa_ins {
+    namespace {
+        /**
+         * @brief Re-express a lever arm given in the declared cell frame in the
+         *        internal body frame.
+         *
+         * The navigation/body frame used everywhere else in the project is RFU
+         * (right-forward-up): the IMU coder normalises 'flu' / 'frd' input to
+         * it the same way (hwa_ins_coder.cpp).  The AntennaLever cells carry a
+         * Type attribute, so honoring it here keeps the GNSS/UWB lever arms -
+         * and therefore the attitude-dependent part of the GNSS/UWB factors and
+         * of the VIO_FIRST yaw alignment - consistent with the rest of the
+         * pipeline instead of silently assuming RFU.
+         */
+        Triple leverToBody(const std::string& type, const Triple& lever)
+        {
+            if (type == "FLU")   // forward-left-up -> right-forward-up
+            {
+                SO3 R; R << 0, -1, 0,
+                            1,  0, 0,
+                            0,  0, 1;
+                return R * lever;
+            }
+            if (type == "FRD")   // forward-right-down -> right-forward-up
+            {
+                SO3 R; R << 0, 1, 0,
+                            1, 0, 0,
+                            0, 0, -1;
+                return R * lever;
+            }
+            return lever;        // RFU (or unspecified) is already the body frame
+        }
+    }
+
     UNIT_TYPE str2Unit(const std::string& s)
     {
         std::string tmp = s;
@@ -766,10 +799,11 @@ namespace hwa_set{
     Triple set_ign::uwb_lever()
     {
         xml_node lever = _doc.child(XMLKEY_ROOT).child(XMLKEY_IGN).child("UltraWideBand").child("AntennaLever");
+        string type = lever.attribute("Type").value();
         double lx = lever.attribute("X").as_double();
         double ly = lever.attribute("Y").as_double();
         double lz = lever.attribute("Z").as_double();
-        return Triple(lx, ly, lz);
+        return leverToBody(type, Triple(lx, ly, lz));
     }
 
     IGN_TYPE set_ign::_ign_type_()
@@ -829,11 +863,7 @@ namespace hwa_set{
         double X = LeverNode.attribute("X").as_double();
         double Y = LeverNode.attribute("Y").as_double();
         double Z = LeverNode.attribute("Z").as_double();
-        if (type == "RFU")
-        {
-            // X; Y; Z;
-        }
-        return Triple(X, Y, Z);
+        return leverToBody(type, Triple(X, Y, Z));
     }
 
     double set_ign::TS()

@@ -1,7 +1,9 @@
 #include "hwa_ins_proc_publish.h"
+#include "hwa_ins_viewer_panel.h"
 #include <random>
 #include <cmath>
 #include <cstdint>
+#include <atomic>
 
 void MyPerspective(GLdouble fov, GLdouble aspectRatio, GLdouble zNear, GLdouble zFar);
 void framebuffer_size_callback(GLFWwindow* window, int width, int height);
@@ -27,6 +29,33 @@ bool mb_show_gvio_trajectory = true;   // Display toggle (G): G-VIO raw trajecto
 bool mb_show_pg_trajectory = true;     // Display toggle (P): pose-graph optimized trajectory
 bool mb_show_loop_closure = true;      // Display toggle (L): loop-closure red lines
 bool mb_show_lidar_map = true;         // Display toggle (M): decimated lidar map cloud
+bool mb_show_vis_features = true;      // Display toggle (V): visual 3D feature map
+
+// Fixed colour of the visual feature map (RGB).  Chosen so the landmarks
+// stay distinguishable from the lidar height ramp (blue..red), from the blue
+// G-VIO path, the green pose-graph path and the red loop-closure edges.
+static const unsigned char kVisFeatR = 255;   // orange/yellow
+static const unsigned char kVisFeatG = 190;
+static const unsigned char kVisFeatB = 0;
+
+// Display-control panel (rviz-like "Display" list in the top-left corner).
+// Every row points at the very same flag its hotkey toggles, so a click on
+// the panel and the key stay in sync; see hwa_ins_viewer_panel.h.
+static hwa_ins::viewer_display_toggle g_display_toggles[] = {
+    { "G-VIO PATH",   &mb_show_gvio_trajectory },
+    { "POSE-GRAPH",   &mb_show_pg_trajectory },
+    { "LOOP EDGES",   &mb_show_loop_closure },
+    { "LIDAR MAP",    &mb_show_lidar_map },
+    { "VIS FEATURES", &mb_show_vis_features },
+    { "GRID",         &mb_grid },
+    { "AXIS",         &mb_axis },
+    { "MODELS",       &mb_KFs },
+};
+static const int g_display_toggle_count =
+    static_cast<int>(sizeof(g_display_toggles) / sizeof(g_display_toggles[0]));
+static unsigned int g_display_panel_tex = 0;   // cached label bitmap
+static int g_display_panel_w = 0;
+static int g_display_panel_h = 0;
 
 // Height ramp of the lidar map preview: local ENU z [m], relative to the first
 // IMU position (the ground lies ~1.7 m below it) -> blue (low) .. red (high).
@@ -85,7 +114,7 @@ double m_curr_Z0 = 0;
 
 bool is_pressL = false;
 bool is_pressR = false;
-bool mb_stop = false;
+std::atomic<bool> mb_stop{ false };
 
 hwa_ins::ins_viewer::ins_viewer()
 {
@@ -101,7 +130,10 @@ hwa_ins::ins_viewer::ins_viewer()
 
 hwa_ins::ins_viewer::~ins_viewer()
 {
-    ins_viewer::vptr.erase(std::find(ins_viewer::vptr.begin(), ins_viewer::vptr.end() - 1, this));
+    Hide();
+    auto it = std::find(ins_viewer::vptr.begin(), ins_viewer::vptr.end(), this);
+    if (it != ins_viewer::vptr.end())
+        ins_viewer::vptr.erase(it);
 
 }
 
@@ -138,6 +170,14 @@ void hwa_ins::ins_viewer::Run()
     glfwSetWindowSize(window, 1200, 900);
     glfwSetInputMode(window, GLFW_STICKY_MOUSE_BUTTONS, 1);
 
+    // Hotkeys (left mouse: rotate, right mouse: pan, wheel: zoom).  The same
+    // layers can be switched with the clickable "DISPLAY" panel, top left.
+    std::cout << "[viewer] hotkeys: G=G-VIO path  P=pose-graph path  "
+                 "L=loop-closure edges  M=lidar map cloud  "
+                 "V=visual feature map  (each key toggles its layer; "
+                 "the top-left DISPLAY panel does the same on click)"
+              << std::endl;
+
     glEnable(GL_DEPTH_TEST);
     glShadeModel(GL_SMOOTH);
     glEnable(GL_BLEND);
@@ -153,7 +193,8 @@ void hwa_ins::ins_viewer::Run()
         usleep(20000);
 #endif
         std::unique_lock<std::mutex> lock(m_mutex);
-        glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+        // Pure black background (same look as rviz on Linux).
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         //paint
         glMatrixMode(GL_MODELVIEW);
@@ -248,6 +289,22 @@ void hwa_ins::ins_viewer::Run()
             glVertexPointer(3, GL_FLOAT, 0, mv_lidar_map_xyz.data());
             glColorPointer(3, GL_UNSIGNED_BYTE, 0, mv_lidar_map_rgb.data());
             glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(mv_lidar_map_xyz.size() / 3));
+            glDisableClientState(GL_COLOR_ARRAY);
+            glDisableClientState(GL_VERTEX_ARRAY);
+        }
+        // Visual 3D feature map (toggle key V): the landmarks the VINS front
+        // end triangulated and the last nonlinear optimization declared valid
+        // (solver_flag == 1).  Drawn from client-side vertex arrays like the
+        // lidar preview; the cloud keeps growing because a landmark that slid
+        // out of the estimator window stays in the map.
+        if (mb_show_vis_features && !mv_vis_feat_xyz.empty())
+        {
+            glPointSize(3.0f);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glEnableClientState(GL_COLOR_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 0, mv_vis_feat_xyz.data());
+            glColorPointer(3, GL_UNSIGNED_BYTE, 0, mv_vis_feat_rgb.data());
+            glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(mv_vis_feat_xyz.size() / 3));
             glDisableClientState(GL_COLOR_ARRAY);
             glDisableClientState(GL_VERTEX_ARRAY);
         }
@@ -399,6 +456,13 @@ void hwa_ins::ins_viewer::Run()
             }
         }
 
+        // rviz-like display-control panel (top left).  Drawn last so that it
+        // stays on top of the 3D scene; a click on a row toggles that layer.
+        hwa_ins::ViewerDrawDisplayPanel(window, g_display_toggles,
+                                        g_display_toggle_count,
+                                        &g_display_panel_tex,
+                                        &g_display_panel_w, &g_display_panel_h);
+
         /* Swap front and back buffers */
         glfwSwapBuffers(window);
 
@@ -420,6 +484,9 @@ void hwa_ins::ins_viewer::ClearView()
     mv_pointCloud.clear();
     mv_lidar_map_xyz.clear();
     mv_lidar_map_rgb.clear();
+    mv_vis_feat_xyz.clear();
+    mv_vis_feat_rgb.clear();
+    mv_vis_feat_slot.clear();
 }
 
 void hwa_ins::ins_viewer::SetFrames(const Frames &f)
@@ -479,6 +546,49 @@ void hwa_ins::ins_viewer::ClearLidarMap()
     std::unique_lock<std::mutex> lock(m_mutex);
     mv_lidar_map_xyz.clear();
     mv_lidar_map_rgb.clear();
+}
+
+void hwa_ins::ins_viewer::UpdateVisualFeatureMap(
+    const std::vector<std::pair<double, Eigen::Vector3d>> &points)
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    for (const auto &pt : points)
+    {
+        std::map<double, size_t>::iterator it = mv_vis_feat_slot.find(pt.first);
+        size_t slot = 0;
+        if (it == mv_vis_feat_slot.end())
+        {
+            // First time this feature id is sent: append one vertex.  A later
+            // update of the same id overwrites this slot in place, so a
+            // re-sent (pose-graph corrected) set MOVES the point instead of
+            // adding a duplicate.
+            slot = mv_vis_feat_xyz.size() / 3;
+            mv_vis_feat_slot[pt.first] = slot;
+            mv_vis_feat_xyz.push_back(0.0f);
+            mv_vis_feat_xyz.push_back(0.0f);
+            mv_vis_feat_xyz.push_back(0.0f);
+            mv_vis_feat_rgb.push_back(kVisFeatR);
+            mv_vis_feat_rgb.push_back(kVisFeatG);
+            mv_vis_feat_rgb.push_back(kVisFeatB);
+        }
+        else
+        {
+            slot = it->second;
+            if (slot * 3 + 2 >= mv_vis_feat_xyz.size())
+                continue;                   // defensive: keep the arrays in step
+        }
+        mv_vis_feat_xyz[slot * 3 + 0] = static_cast<float>(pt.second(0));
+        mv_vis_feat_xyz[slot * 3 + 1] = static_cast<float>(pt.second(1));
+        mv_vis_feat_xyz[slot * 3 + 2] = static_cast<float>(pt.second(2));
+    }
+}
+
+void hwa_ins::ins_viewer::ClearVisualFeatureMap()
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    mv_vis_feat_xyz.clear();
+    mv_vis_feat_rgb.clear();
+    mv_vis_feat_slot.clear();
 }
 
 void hwa_ins::ins_viewer::SetPlaneCloud(const std::vector<Triple> &_pcs, const std::vector<std::vector<Triple>> & _near_points)
@@ -602,6 +712,16 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
     glfwGetCursorPos(window, &xpos, &ypos);
     if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS)
     {
+        // A click on the display panel toggles that row and must not start a
+        // camera rotation.
+        const int panel_row = hwa_ins::ViewerDisplayPanelHit(
+            window, xpos, ypos, g_display_toggle_count);
+        if (panel_row >= 0)
+        {
+            *g_display_toggles[panel_row].value =
+                !(*g_display_toggles[panel_row].value);
+            return;
+        }
         m_mouseL_x = xpos;
         m_mouseL_y = ypos;
         m_rot_Z0 = m_rot_Z;
@@ -678,6 +798,8 @@ void key_callback(GLFWwindow* window, int key, int scancode, int action, int mod
         mb_show_loop_closure = !mb_show_loop_closure;
     if (key == GLFW_KEY_M && action == GLFW_PRESS)
         mb_show_lidar_map = !mb_show_lidar_map;
+    if (key == GLFW_KEY_V && action == GLFW_PRESS)
+        mb_show_vis_features = !mb_show_vis_features;
 
 }
 

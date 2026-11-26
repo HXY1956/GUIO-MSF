@@ -99,6 +99,15 @@ namespace hwa_set
 
         double ransac_threshold(int cam_group_id = 0);
 
+        /// VINS front-end extras (<feature_selector>vins</feature_selector>).
+        /// VINS-Mono's own feature_tracker has NONE of them - it runs plain KLT
+        /// then the F-matrix RANSAC - so the defaults keep that behaviour; set
+        /// them to true to re-enable the IMU-aided tracking of this port.
+        bool vins_flow_back(int cam_group_id = 0);
+        bool vins_imu_prediction(int cam_group_id = 0);
+        bool vins_two_point_ransac(int cam_group_id = 0);
+
+
         double stereo_threshold(int cam_group_id = 0);        ///< TODO
         int max_iteration(int cam_group_id = 0);
         double track_precision(int cam_group_id = 0);
@@ -122,6 +131,8 @@ namespace hwa_set
         bool estimate_extrinsic(int cam_group_id = 0);
         bool estimate_t(int cam_group_id = 0);
         bool loop_closure(int cam_group_id = 0);
+        int min_loop_num(int cam_group_id = 0);
+        bool fast_relocalization(int cam_group_id = 0);
         std::string vocabulary(int cam_group_id = 0);
 
         /**

@@ -46,7 +46,12 @@ namespace hwa_qt {
         bool TimeCostDebugStatus;
         USBInformation usbInfo;
         std::map<double, hwa_vis::MapServer> mapserver;
-        std::unique_ptr<hwa_vis::vis_usb_reader<cv::cuda::GpuMat>> usbCam;
+#ifdef VIS_WITH_CUDA
+        using UsbReaderType = hwa_vis::vis_usb_reader<cv::cuda::GpuMat>;
+#else
+        using UsbReaderType = hwa_vis::vis_usb_reader<cv::Mat>;
+#endif
+        std::unique_ptr<UsbReaderType> usbCam;
         int framecount;
         double vis_internal;
     };

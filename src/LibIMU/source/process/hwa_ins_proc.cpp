@@ -239,6 +239,7 @@ void ins_obj::Update(const std::vector<Triple>& wm, const std::vector<Triple>& v
     //wnb = wib - (qnb * hwa_base::base_att_trans::rv2q(imu.phim / 2)) * eth.wnin;
     fn = qnb * fb;
     an = hwa_base::base_att_trans::rv2q(-eth.wnin * nts_2) * fn + eth.gcc;
+
     gcc_b = -Cbn * eth.gcc;
     // an = hwa_base::base_att_trans::rv2q(-eth.wnin * nts) * fn + eth.gcc;
     Triple vn1 = vn + an * nts;
@@ -257,6 +258,8 @@ void ins_obj::Update(const std::vector<Triple>& wm, const std::vector<Triple>& v
     Xf.block(0, 3, 3, 1) = ve;
     Xf.block(0, 4, 3, 1) = pos_ecef - initial_pos;
 
+    //std::cout << "Time: " << t << "; an: " << std::fixed << std::setprecision(6) << std::setw(15) << an.transpose() <<
+    //    "; gcc: " << eth.gcc.transpose() << "; vn: " << vn.transpose() << std::endl;
     //std::cout << "Time: " << t << "; pos: " << std::fixed << std::setprecision(6) << std::setw(15) << pos_ecef.transpose() << std::endl;
 }
 
@@ -463,7 +466,7 @@ void ins_obj::prt_sins(std::ostringstream& os)
         pos_out = Car_pos;
         vel_out = Ve;
         att_out = att1;
-        att_out(2) = -att_out(2);
+        //att_out(2) = -att_out(2);
         break;
     }
 
@@ -472,7 +475,7 @@ void ins_obj::prt_sins(std::ostringstream& os)
         pos_out = Geo_pos;
         vel_out = vn;
         att_out = att1;
-        att_out(2) = -att_out(2);
+        //att_out(2) = -att_out(2);
         break;
     }
         /// the att_out is positive if defination is from north to west[-Pi,Pi]

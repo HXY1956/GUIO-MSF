@@ -11,8 +11,10 @@
 #include <iomanip>
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
+#ifdef VIS_WITH_CUDA
 #include <opencv2/core/cuda.hpp>
 #include <cuda_runtime.h>
+#endif
 #include "hwa_vis_proc_Standard.h"
 #include "hwa_base_glob.h"
 #include "hwa_base_eigendef.h"
@@ -30,7 +32,9 @@ namespace hwa_vis {
         virtual int GetDeviceID() = 0;
         virtual void Stop() = 0;
         virtual bool Iget(double& ImgT, cv::Mat& l, cv::Mat& r) { return false; }
+#ifdef VIS_WITH_CUDA
         virtual bool Iget(double& ImgT, cv::cuda::GpuMat& l, cv::cuda::GpuMat& r) { return false; }
+#endif
         virtual bool Ipop() = 0;
         virtual bool Iempty() = 0;
         virtual void Iclear() = 0;

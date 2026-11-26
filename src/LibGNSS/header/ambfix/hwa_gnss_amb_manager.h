@@ -109,7 +109,7 @@ namespace hwa_gnss
 		 * Removes oldest epoch data and shifts rover indices
 		 * Maintains satellite-ambiguity consistency in window
 		 */
-		void slidingWindow();
+		void slidingWindow(int drop = 0);
 		/**
 		 * @brief Get total ambiguity parameter count
 		 */

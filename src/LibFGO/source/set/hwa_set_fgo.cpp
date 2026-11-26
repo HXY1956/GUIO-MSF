@@ -13,6 +13,7 @@ set_fgopara::set_fgopara() :
     _relative_pos_var = 0.1;		
     _relative_rot_var = 0.001;			
     _window_size = 10;
+    _local_window = false;
     _set.insert(XMLKEY_FGO);
 }
 
@@ -115,5 +116,15 @@ int set_fgopara::window_size() {
     if (tmp != "")
         tmp_int = std::stoi(tmp);
     return tmp_int;
+}
+
+bool set_fgopara::local_window() {
+    std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_FGO).child_value("local_window");
+    str_erase(tmp);
+    if (tmp.empty())
+        return _local_window;
+
+    base_type_conv conv;
+    return conv.str2bool(tmp) || tmp == "1";
 }
 

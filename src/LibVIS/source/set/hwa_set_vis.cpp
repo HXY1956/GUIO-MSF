@@ -172,6 +172,50 @@ bool hwa_set::set_vis::stereo(int cam_group_id)
     return res;
 }
 
+// ---- VINS front-end extras (default false == VINS-Mono feature_tracker) ----
+bool hwa_set::set_vis::vins_flow_back(int cam_group_id)
+{
+    bool res = false;
+    std::string tmp;
+    if (!_doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).empty())
+    {
+        tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).child_value("vins_flow_back");
+        str_erase(tmp);
+        if (tmp != "")
+            res = (tmp == "true" || tmp == "1" || tmp == "yes");
+    }
+    return res;
+}
+
+
+bool hwa_set::set_vis::vins_imu_prediction(int cam_group_id)
+{
+    bool res = false;
+    std::string tmp;
+    if (!_doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).empty())
+    {
+        tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).child_value("vins_imu_prediction");
+        str_erase(tmp);
+        if (tmp != "")
+            res = (tmp == "true" || tmp == "1" || tmp == "yes");
+    }
+    return res;
+}
+
+bool hwa_set::set_vis::vins_two_point_ransac(int cam_group_id)
+{
+    bool res = false;
+    std::string tmp;
+    if (!_doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).empty())
+    {
+        tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).child_value("vins_two_point_ransac");
+        str_erase(tmp);
+        if (tmp != "")
+            res = (tmp == "true" || tmp == "1" || tmp == "yes");
+    }
+    return res;
+}
+
 hwa_vis::DISTORTION_TYPE hwa_set::set_vis::cam0_distortion_model(int cam_group_id)
 {
     std::string tmp = "radtan";
@@ -920,6 +964,36 @@ bool hwa_set::set_vis::loop_closure(int cam_group_id)
     if (!_doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).empty())
     {
         tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).child_value("loop_closure");
+        str_erase(tmp);
+        if (tmp != "")
+            res = (tmp == "true" || tmp == "1" || tmp == "yes");
+    }
+    return res;
+}
+
+int hwa_set::set_vis::min_loop_num(int cam_group_id)
+{
+    int res = 25;
+    std::string tmp;
+
+    if (!_doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).empty())
+    {
+        tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).child_value("min_loop_num");
+        str_erase(tmp);
+        if (tmp != "")
+            res = std::stoi(tmp);
+    }
+    return res;
+}
+
+bool hwa_set::set_vis::fast_relocalization(int cam_group_id)
+{
+    bool res = false;
+    std::string tmp;
+
+    if (!_doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).empty())
+    {
+        tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_VIS).find_child_by_attribute("cam_group", "id", std::to_string(cam_group_id).c_str()).child_value("fast_relocalization");
         str_erase(tmp);
         if (tmp != "")
             res = (tmp == "true" || tmp == "1" || tmp == "yes");

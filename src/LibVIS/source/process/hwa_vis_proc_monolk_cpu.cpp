@@ -147,8 +147,6 @@ void vis_mono_lk_cpu::setMask()
             cur_pts.push_back(it.second.first);
             cur_ids.push_back(it.second.second);
             track_cnt.push_back(it.first);
-
-            //！！！ vins 设置为30 ！！！
             cv::circle(mask, it.second.first, 30, 0, -1);
         }
     }
@@ -174,7 +172,7 @@ void vis_mono_lk_cpu::addnewFeatures()
         if (mask.type() != CV_8UC1)
             cout << "mask type wrong " << endl;
         //MIN_DIST=30
-        cv::goodFeaturesToTrack(cur_img, n_pts, n_max_cnt, 0.001, 30, mask);
+        cv::goodFeaturesToTrack(cur_img, n_pts, n_max_cnt, 0.01, 30, mask);
     }
     else
         n_pts.clear();
@@ -239,19 +237,24 @@ void vis_mono_lk_cpu::rejectWithF()
         undistortPoints(
             cur_pts, _cam0_intrinsics, _cam0_distortion_model,
             _cam0_distortion_coeffs, un_cur_pts);
+        const double FOCAL = _cam0_intrinsics[0];
+        for (size_t i = 0; i < un_cur_pts.size(); ++i)
+        {
+            un_prev_pts[i].x = static_cast<float>(FOCAL * un_prev_pts[i].x + col / 2.0);
+            un_prev_pts[i].y = static_cast<float>(FOCAL * un_prev_pts[i].y + row / 2.0);
+            un_cur_pts[i].x = static_cast<float>(FOCAL * un_cur_pts[i].x + col / 2.0);
+            un_cur_pts[i].y = static_cast<float>(FOCAL * un_cur_pts[i].y + row / 2.0);
+        }
 
         vector<uchar> status;
-        cv::findFundamentalMat(prev_pts, cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
+        cv::findFundamentalMat(un_prev_pts, un_cur_pts, cv::FM_RANSAC, 1.0, 0.99, status);
         _reduceVector(prev_pts, status);
-        _reduceVector(cur_pts, status);
-
         _reduceVector(prev_ids, status);
+        _reduceVector(cur_pts, status);
         _reduceVector(cur_ids, status);
         _reduceVector(track_cnt, status);
 
         after_ransac = cur_pts.size();
-
-
     }
 }
 
@@ -260,50 +263,6 @@ double vis_mono_lk_cpu::distance(cv::Point2f& pt1, cv::Point2f& pt2)
     double dx = pt1.x - pt2.x;
     double dy = pt1.y - pt2.y;
     return sqrt(dx * dx + dy * dy);
-}
-
-void vis_mono_lk_cpu::undistortPoints(
-    const vector<cv::Point2f>& pts_in,
-    const cv::Vec4d& intrinsics,
-    const string& distortion_model,
-    const cv::Vec4d& distortion_coeffs,
-    vector<cv::Point2f>& pts_out,
-    const cv::Matx33d& rectification_matrix,
-    const cv::Vec4d& new_intrinsics)
-{
-
-    if (pts_in.size() == 0)
-        return;
-
-    const cv::Matx33d K(
-        intrinsics[0], 0.0, intrinsics[2],
-        0.0, intrinsics[1], intrinsics[3],
-        0.0, 0.0, 1.0);
-
-    const cv::Matx33d K_new(
-        new_intrinsics[0], 0.0, new_intrinsics[2],
-        0.0, new_intrinsics[1], new_intrinsics[3],
-        0.0, 0.0, 1.0);
-
-
-    if (distortion_model == "radtan")
-    {
-        cv::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    else if (distortion_model == "equidistant")
-    {
-        cv::fisheye::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    else
-    {
-        printf("The model %s is unrecognized, use radtan instead...",
-            distortion_model.c_str());
-        cv::undistortPoints(pts_in, pts_out, K, distortion_coeffs,
-            rectification_matrix, K_new);
-    }
-    return;
 }
 
 void vis_mono_lk_cpu::integrateImuData(cv::Matx33f& cam0_R_p_c)

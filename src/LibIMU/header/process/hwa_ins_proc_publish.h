@@ -82,9 +82,25 @@ namespace hwa_ins
         */
         void UpdateLidarMapCloud(const std::vector<Triple> &ecef_points);
 
+        /// Drop the lidar map cloud (and any point still waiting for the local
+        /// frame) so UpdateLidarMapCloud() can re-add the corrected set.
+        void ClearLidarMapCloud();
+
+        /// Append/refresh the visual 3D feature map (VINS landmarks, ECEF) in
+        /// the preview.  The points are keyed by feature id inside the viewer,
+        /// so re-sending a corrected set MOVES the existing points instead of
+        /// duplicating them.
+        void UpdateVisualFeatureMap(const std::vector<std::pair<double, Eigen::Vector3d>> &ecef_points);
+
+        /// Drop the visual feature map (and any point still waiting for the
+        /// local frame) so a full corrected set can be re-uploaded.
+        void ClearVisualFeatureMap();
+
     private:
         /// rotate the buffered map cloud once the local frame is known
         void _flushPendingLidarMap();
+        /// same for the buffered visual feature map
+        void _flushPendingVisualFeatureMap();
         
         ins_viewer *viewer=nullptr;                // the core class of trajectory display
         bool firstFlag_imu = true;        // A indicator to determine the value of _init_imupos
@@ -96,6 +112,7 @@ namespace hwa_ins
         Triple _init_imupos;    // transfer the zero of the IMU coordinate
         SO3 R_e_n;          // rotation from ECEF frame to ENU frame for first imudata
         std::vector<Triple> _pending_lidar_map;   // ECEF, waiting for R_e_n
+        std::vector<std::pair<double, Eigen::Vector3d>> _pending_vis_feat_map; // ECEF, waiting for R_e_n
 
         
     };

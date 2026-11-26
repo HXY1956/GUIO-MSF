@@ -30,6 +30,13 @@ struct PGKeyFrame {
     // measurements (rot/pos hold the optimized "global" pose).
     Eigen::Matrix3d vio_rot = Eigen::Matrix3d::Identity();
     Eigen::Vector3d vio_pos = Eigen::Vector3d::Zero();
+    // Camera-IMU extrinsic (camera -> body) that was CURRENT when this keyframe
+    // was inserted, i.e. the estimator's optimised extrinsic, not the constant
+    // value from the config.  The estimator optimises it (estimate_extrinsic),
+    // so a frozen config copy makes every loop PnP ~1 deg inconsistent with the
+    // landmarks that were built with the live extrinsic.
+    Eigen::Matrix3d R_cb = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_cb = Eigen::Vector3d::Zero();
 
     cv::Mat image;                     // gray image (released after BRIEF extraction)
 
@@ -40,8 +47,8 @@ struct PGKeyFrame {
     // tracked feature locations used for window BRIEF matching
     std::vector<cv::KeyPoint> window_keypoints;
 
-    // 3D landmarks (ECEF) + 2D observations of the tracked features
-    std::vector<cv::Point3f> point_3d;
+    // 3D landmarks (ECEF, double) + 2D observations of the tracked features
+    std::vector<Eigen::Vector3d> point_3d;
     std::vector<cv::Point2f> point_2d_uv;
     std::vector<cv::Point2f> point_2d_norm;
     std::vector<double> point_id;
@@ -51,6 +58,15 @@ struct PGKeyFrame {
     int loop_inliers = 0;
     double loop_score = 0.0;
     Eigen::Matrix<double, 8, 1> loop_info = Eigen::Matrix<double, 8, 1>::Zero();
+
+    // Absolute position measurement for this keyframe's epoch (UWB indoors /
+    // GNSS outdoors).  The FGO fills it only while an absolute source is really
+    // active; PGPoseGraph::optimizeGraph() turns it into a 3DoF position
+    // residual, so a loop closure and the absolute constraints are traded off
+    // inside ONE problem instead of one of them being switched off.
+    bool has_abs = false;
+    Eigen::Vector3d abs_pos_ecef = Eigen::Vector3d::Zero();
+    double abs_sigma = 0.0;            // 1-sigma of that position [m]
 
     // BRIEF descriptors / BoW (opaque, keeps boost out of the FGO TUs)
     std::shared_ptr<PGKeyFrameDBoW> dbow;
@@ -69,12 +85,23 @@ struct RawKeyFrame {
     double time = 0.0;
     Eigen::Matrix3d rot = Eigen::Matrix3d::Identity();
     Eigen::Vector3d pos = Eigen::Vector3d::Zero();
+    // Live camera-IMU extrinsic (camera -> body) of the estimator at this
+    // epoch.  The estimator optimises the extrinsic, so the pose graph must not
+    // keep using the constant config value (see PGKeyFrame::R_cb).
+    Eigen::Matrix3d R_cb = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_cb = Eigen::Vector3d::Zero();
     std::string image_path;            // gray image path (read inside the worker)
 
-    std::vector<cv::Point3f> point_3d;      // ECEF
+    std::vector<Eigen::Vector3d> point_3d;  // ECEF (double: float32 ulp is 0.125..0.5 m at 1e6 m)
     std::vector<cv::Point2f> point_2d_uv;   // pixel
     std::vector<cv::Point2f> point_2d_norm; // normalized
     std::vector<double> point_id;
+
+    // Absolute position of this epoch, empty when no absolute source is active.
+    bool has_abs = false;
+    bool equalize = false;
+    Eigen::Vector3d abs_pos_ecef = Eigen::Vector3d::Zero();
+    double abs_sigma = 0.0;                 // 1-sigma [m]
 };
 
 struct PGLoopResult {
@@ -115,7 +142,7 @@ struct PGConfig {
     int vocab_train_frames = 50;
     int dbow_top = 4;
     int dbow_min_id_gap = 50;
-    int min_loop_num = 25;             // VINS MIN_LOOP_NUM (matches + PnP inliers)
+    int min_loop_num = 25;
 
     // loop acceptance / sanity checks (VINS)
     double min_loop_score = 0.015;
@@ -124,13 +151,12 @@ struct PGConfig {
     double min_loop_time_gap = 15.0;
     int max_loop_distance = 30;
 
-    // keyframe insertion thinning (mirrors VINS pose_graph_node:
-    // SKIP_FIRST_CNT + SKIP_DIS). Without it the pose graph database grows at
-    // the FGO marginalization rate and DBoW2's inverted-file query becomes
-    // quadratic, which makes the worker appear stuck in db.query().
+    // VINS pose_graph_node skips the first few keyframes and optionally applies
+    // SKIP_DIS. The FGO keyframe decision is the primary graph cadence, so the
+    // extra motion gate is disabled by default to avoid thinning the graph twice.
     int skip_first_cnt = 10;              // ignore the first few keyframes
-    double min_keyframe_disp = 0.15;      // min translation (m) from last PG keyframe
-    double min_keyframe_yaw_deg = 5.0;    // min yaw change (deg) from last PG keyframe
+    double min_keyframe_disp = 0.0;       // optional VINS SKIP_DIS [m]
+    double min_keyframe_yaw_deg = 0.0;    // optional extra yaw gate [deg]
     size_t max_raw_queue = 32;            // bound the worker backlog (drop oldest)
     // Bound the retained pose-graph keyframe window (and the DBoW database).
     // Once full, the oldest keyframes are pruned so DBoW2's full inverted-file
@@ -139,6 +165,16 @@ struct PGConfig {
     size_t max_pg_keyframes = 5000;       // sliding window: drop oldest beyond this
 
     bool enable_posegraph_opt = true;
+    // Loop-closure detection / 4DoF re-optimization switch.  It is INDEPENDENT
+    // of the pose-graph worker: the worker always runs (keyframe list,
+    // corrections, .pg export).  When false the vocabulary is never loaded,
+    // detectLoop() is never called and no loop edge can enter the graph, so
+    // the pose graph degenerates to the raw VIO odometry it was fed with.
+    bool loop_closure = true;
+    // VINS-Mono FAST_RELOCALIZATION. When false, accepted loops still update
+    // the pose graph, but no match-point payload / window relocalization factor
+    // is produced.
+    bool fast_relocalization = false;
 
 
     std::string _cam0_distortion_model;            ///<  distortion model of camera

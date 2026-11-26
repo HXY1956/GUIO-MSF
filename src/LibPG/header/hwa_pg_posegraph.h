@@ -4,6 +4,7 @@
 #include "hwa_pg_types.h"
 #include "hwa_pg_database.h"
 #include <Eigen/Dense>
+#include <cstdint>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,18 @@ public:
         Eigen::Vector4d cam_instrinsics, Eigen::Vector4d cam_distortion_coeffs, std::string cam_distortion_model);
     void setVocabularyPath(const std::string& p) { cfg_.vocabulary_path = p; }
     void setBriefPattern(const std::string& p) { cfg_.brief_pattern = p; }
+    // Loop-closure detection / pose-graph re-optimization switch.  The worker
+    // thread is created unconditionally; with loop closure disabled the
+    // vocabulary is never loaded and detectLoop() is never called, so the pose
+    // graph keeps collecting keyframes (and exporting the .pg trajectory) while
+    // performing no loop detection and no 4DoF optimization.
+    void setLoopClosureEnabled(bool on) { cfg_.loop_closure = on; }
+    // BRIEF/PnP inlier count required before a loop edge is accepted.
+    void setMinLoopNum(int n);
+    // VINS-Mono FAST_RELOCALIZATION switch. When false, the graph still runs
+    // loop detection and 4DoF optimization, but no relocalization payload is
+    // published to the sliding window.
+    void setFastRelocalization(bool on) { cfg_.fast_relocalization = on; }
     // VINS-style keyframe thinning: skip the first `skip_first` keyframes, then
     // only accept a keyframe when translation >= min_disp (m) or yaw change
     // >= min_yaw_deg (deg) from the last accepted pose-graph keyframe.
@@ -55,22 +68,29 @@ public:
         const cv::Matx33d& rectification_matrix = cv::Matx33d::eye(),
         const cv::Vec4d& new_intrinsics = cv::Vec4d(1, 1, 0, 0));
     // Push a raw keyframe; loop detection / BRIEF / optimization run in the
-    // background worker thread. Non-blocking.
-    void addKeyFrame(const RawKeyFrame& raw);
+    // background worker thread. The returned ticket can be passed to
+    // waitForKeyFrameProcessed() to close the enqueue/detect race.
+    std::uint64_t addKeyFrame(const RawKeyFrame& raw);
 
-    // Latest relocalization result (if a loop was found recently).
-    // VINS-Mono FAST_RELOCALIZATION semantics: the old (loop) keyframe's
-    // normalized observations + feature ids, plus the old keyframe pose in the
-    // world frame (ECEF here). The FGO side anchors the sliding-window feature
-    // structure to these observations via a reprojection factor.
-    bool getReloResult(double& time, Eigen::Vector3d& old_pos, Eigen::Matrix3d& old_rot,
-                       std::vector<std::pair<double, Eigen::Vector2d>>& obs) const;
+    // Atomically consume the latest completed relocalization event. A result is
+    // delivered exactly once, including the corrected old keyframe pose
+    // (`prev_relo_*` in VINS-Mono) and a monotonically increasing sequence.
+    bool takeReloResult(double& time,
+                        Eigen::Vector3d& raw_old_pos,
+                        Eigen::Matrix3d& raw_old_rot,
+                        Eigen::Vector3d& corrected_old_pos,
+                        Eigen::Matrix3d& corrected_old_rot,
+                        std::vector<std::pair<double, Eigen::Vector2d>>& obs,
+                        std::uint64_t& sequence);
+
+    // Wait until the worker has completed (including any loop optimization)
+    // the raw keyframe carrying `ticket`.
+    bool waitForKeyFrameProcessed(std::uint64_t ticket, int timeout_ms);
 
     // Two-phase relocalization handshake: the worker announces a detected loop
-    // BEFORE running the (slow) 4DoF pose-graph optimization and publishes the
-    // corrected old-frame anchor only afterwards. The FGO main thread calls
-    // isReloPending()/waitForReloReady() so the loop keyframe cannot slide out
-    // of the sliding window while the graph is being optimized.
+    // before running the 4DoF optimization and publishes the corrected old
+    // keyframe afterwards. New code should wait on the keyframe ticket above;
+    // these accessors remain for diagnostics and compatibility.
     bool isReloPending() const;
     // Wait up to timeout_ms (<=0: forever) until the pending anchor is
     // published. Returns true when a relocalization result is available.
@@ -82,6 +102,23 @@ public:
     // initialized in the corrected map frame with this drift. Returns false
     // (identity) before the first loop optimization.
     bool getDrift(double& yaw_deg, Eigen::Vector3d& t) const;
+
+    // The same drift expressed directly in ECEF, for consumers that hold ECEF
+    // poses (the published / visualised VIO odometry):
+    //     p' = dR * p + dt ,   R' = dR * R
+    // VINS-Mono applies exactly this drift to its published pose
+    // (drift_correct_r / drift_correct_t in visualization.cpp); the estimator
+    // state and the .ins trajectory stay in the raw VIO frame.
+    bool getDriftTransform(Eigen::Matrix3d& dR_ecef, Eigen::Vector3d& dt_ecef) const;
+
+    // VINS PoseGraph::updateKeyFrameLoop(): the estimator sends back the
+    // optimized relative pose between the relocalized frame and the old loop
+    // keyframe. It is NOT the estimator's drift_correct_r/t. The pose graph
+    // updates the loop edge and recomputes its own raw -> corrected drift.
+    bool updateRelocalizationConstraint(double loop_time,
+                                        const Eigen::Vector3d& relative_t,
+                                        const Eigen::Quaterniond& relative_q,
+                                        double relative_yaw);
 
     size_t size() const;
 
@@ -125,6 +162,19 @@ public:
     // optimized ECEF position) pairs, in keyframe order.
     bool getPoseGraphFinalTrajectory(std::vector<std::pair<double, Eigen::Vector3d>>& out);
 
+    // Same drain-then-dump, but each keyframe keeps its ATTITUDE: the .pg file
+    // needs it because the evaluation shifts the body trajectory to the prism
+    // by rotating trans_B2Prism with the attitude of that very epoch.
+    //   rot / pos          : optimized (map-frame) pose   -> the one to export
+    //   vio_rot / vio_pos  : raw VIO snapshot             -> kept for reference
+    bool getPoseGraphFinalPoses(std::vector<PGKeyframePose>& out);
+
+    // The fixed session-local ENU frame the 4DoF yaw is expressed in:
+    // C_ecef_local maps ECEF -> local (z = local up), p0 = its ECEF origin.
+    // Needed to turn a keyframe's ECEF body attitude into the same
+    // [pitch, roll, yaw] the INS writes into the .ins file.
+    bool getLocalFrame(Eigen::Matrix3d& C_ecef_local, Eigen::Vector3d& p0_ecef) const;
+
 private:
     PGConfig cfg_;
     PGDatabase db_;
@@ -135,10 +185,12 @@ private:
     std::thread worker_;
     mutable std::mutex m_queue_;
     std::condition_variable cv_;
-    std::queue<RawKeyFrame> raw_queue_;
+    std::queue<std::pair<std::uint64_t, RawKeyFrame>> raw_queue_;
     bool stop_ = false;
     bool worker_stopped_ = false;
     bool vocab_attempted_ = false;
+    std::uint64_t next_raw_ticket_ = 0;
+    std::uint64_t processed_raw_ticket_ = 0;
     size_t pose_version_ = 0;      ///< bumped when optimizeGraph() moves the poses
     int skip_first_done_ = 0;
     bool last_pg_pose_valid_ = false;
@@ -154,11 +206,19 @@ private:
     Eigen::Matrix3d relo_old_rot_ = Eigen::Matrix3d::Identity();
     std::vector<std::pair<double, Eigen::Vector2d>> relo_obs_; // (feature id, old kf normalized obs)
     bool relo_found_ = false;
+    std::uint64_t relo_sequence_ = 0;
 
     // raw -> corrected drift (worker-maintained under m_queue_)
     bool drift_valid_ = false;
     double drift_yaw_deg_ = 0.0;
     Eigen::Vector3d drift_t_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d drift_dR_ecef_ = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d drift_dt_ecef_ = Eigen::Vector3d::Zero();
+
+    // the corrected (post-optimizeGraph) old-frame anchor, so the FGO side can
+    // reproduce VINS `prev_relo_r/t`; guarded by m_relo_ like the raw anchor.
+    Eigen::Vector3d relo_ref_pos_ = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d relo_ref_rot_ = Eigen::Matrix3d::Identity();
 
     // Fixed session-local ENU frame (z = local up at the first accepted
     // keyframe). The 4DoF yaw and the raw->corrected drift are expressed in

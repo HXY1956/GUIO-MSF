@@ -4,7 +4,11 @@ namespace hwa_qt {
     qt_feature_manager::qt_feature_manager(hwa_set::set_base* _gset, USBInformation _usbInfo, QObject* parent) : QObject(parent),
         gset(_gset), usbInfo(_usbInfo), camobj(_gset, usbInfo.ID), framecount(0)
     {
+#ifdef VIS_WITH_CUDA
         camobj.imgproc = std::make_unique<hwa_vis::vis_stereo_lk_gpu>(gset, usbInfo.ID);
+#else
+        camobj.imgproc = std::make_unique<hwa_vis::vis_stereo_lk_cpu>(gset, usbInfo.ID);
+#endif
         vis_internal = dynamic_cast<hwa_set::set_proc*>(gset)->visinterval();
     }
     qt_feature_manager::~qt_feature_manager() {
@@ -27,7 +31,11 @@ namespace hwa_qt {
                 captureThread->join();
             return;
         }
+#ifdef VIS_WITH_CUDA
         auto tmp = dynamic_cast<hwa_vis::vis_stereo_lk_gpu*>(camobj.imgproc.get());
+#else
+        auto tmp = dynamic_cast<hwa_vis::vis_stereo_lk_cpu*>(camobj.imgproc.get());
+#endif
         if (!usbCam->Iget(tmp->imageGroup.first, tmp->imageGroup.second.first, tmp->imageGroup.second.second)) {
             std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(1000.0 / usbInfo.framerate));
             return;
@@ -41,7 +49,9 @@ namespace hwa_qt {
         timestamp = std::round(timestamp / vis_internal) * vis_internal;
         auto iter = vel_map.lower_bound(timestamp);
         if (iter != vel_map.end()) camobj.imgproc->mean_ang_vel = iter->second;
-        else camobj.imgproc->mean_ang_vel = cv::Vec3f::zeros();
+        // Vec::all() exists in both 3.4 and 4.x; Vec3f::zeros() only exists in 4.x
+        // (in 3.4 it returns the Matx base and cannot be assigned to a Vec).
+        else camobj.imgproc->mean_ang_vel = cv::Vec3f::all(0);
         camobj._pointcloud = camobj.imgproc->ProcessBatch();
         emit NewMap(timestamp, camobj._pointcloud);
         cv::Mat frame_copy = camobj.imgproc->get_out_img();
@@ -54,7 +64,7 @@ namespace hwa_qt {
         std::stringstream usbSavePath;
         usbSavePath << usbInfo.dir << "\\CamData\\vis_usb_reader\\" << usbInfo.usbname;
         std::filesystem::create_directories(usbSavePath.str().c_str());
-        usbCam = std::make_unique<hwa_vis::vis_usb_reader<cv::cuda::GpuMat>>(usbInfo.ID, usbInfo.usbname, usbInfo.devicepathlist, usbSavePath.str(), false,
+        usbCam = std::make_unique<UsbReaderType>(usbInfo.ID, usbInfo.usbname, usbInfo.devicepathlist, usbSavePath.str(), false,
             true, usbInfo.framesize, usbInfo.framerate);
         if (usbCam->Init()) {
             captureThread = std::make_unique<std::thread>(

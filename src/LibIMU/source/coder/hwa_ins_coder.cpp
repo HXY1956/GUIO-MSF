@@ -1,6 +1,8 @@
 #include "hwa_ins_coder.h"
 #include "hwa_ins_data.h"
 #include "hwa_base_string.h"
+#include <cstdlib>      // std::getenv / std::atof for HWA_IMU_MIN_DT_MS
+#include <iostream>
 
 hwa_ins::ins_coder::ins_coder(set_base* s, std::string version, int sz): base_coder(s, sz),
 _ts(0.005),
@@ -18,6 +20,10 @@ _order("garfu")
     _order = dynamic_cast<set_ins*>(s)->order();
     t_beg = dynamic_cast<set_ins*>(_set)->start();
     t_end = dynamic_cast<set_ins*>(_set)->end();
+    _min_dt = 0.001;
+    _last_kept_t = -1.0;
+    _imu_dropped = 0;
+    _dt_rec = _ts;
 }
 
 int hwa_ins::ins_coder::decode_head(char* buff, int sz, std::vector<std::string>& errmsg)
@@ -28,7 +34,6 @@ int hwa_ins::ins_coder::decode_head(char* buff, int sz, std::vector<std::string>
 
 int hwa_ins::ins_coder::decode_data(char* buff, int sz, int& cnt, std::vector<std::string>& errmsg)
 {
-
     if (_complete || base_coder::_add2buffer(buff, sz) == 0) {
         return 0; 
     };
@@ -179,6 +184,21 @@ int hwa_ins::ins_coder::decode_data(char* buff, int sz, int& cnt, std::vector<st
 
             _tt = t;
 
+            const double t_prev = _last_kept_t;
+            //if (_min_dt > 0.0 && t_prev >= 0.0 && (t - t_prev) < _min_dt)
+            //{
+            //    ++_imu_dropped;
+            //    if (_imu_dropped == 1 || (_imu_dropped % 20000) == 0)
+            //        std::cout << "[IMU] dropped " << _imu_dropped
+            //                  << " near-duplicate record(s); last dt="
+            //                  << (t - t_prev) * 1000.0 << " ms < "
+            //                  << _min_dt * 1000.0 << " ms" << std::endl;
+            //    base_coder::_consume(tmpsize);
+            //    continue;
+            //}
+            _last_kept_t = t;
+            _dt_rec = (t_prev >= 0.0 && (t - t_prev) > 0.0) ? (t - t_prev) : _ts;
+
             ///<-- modified by wh  substr(2,3) -> substr(_order.size()-3,3) ;   for read mag data
             if (_order.substr(_order.size() - 3, 3) == "rfu")  // right -> forward -> up
             {
@@ -231,16 +251,16 @@ int hwa_ins::ins_coder::decode_data(char* buff, int sz, int& cnt, std::vector<st
             case RAD:
                 break;
             case DEG:
-                wtmp *= glv.deg; break;
+                wtmp *= glv.deg ; break;
             case RPS:
-                wtmp *= _ts; break;
+                wtmp *= _dt_rec; break;
             case DPS:
-                wtmp *= glv.dps * _ts; //cerr << glv.dps;
+                wtmp *= glv.dps * _dt_rec; //cerr << glv.dps;
                 break;
             case RPH:
-                wtmp /= glv.hur * _ts; break;
+                wtmp /= glv.hur * _dt_rec; break;
             case DPH:
-                wtmp *= glv.dph * _ts; break;
+                wtmp *= glv.dph * _dt_rec; break;
             default:
                 break;
             }
@@ -249,7 +269,7 @@ int hwa_ins::ins_coder::decode_data(char* buff, int sz, int& cnt, std::vector<st
             case MPS:
                 break;
             case MPS2:
-                vtmp *= _ts; break;
+                vtmp *= _dt_rec; break;
             case DEG:
             case RPS:
             case RPH:
@@ -266,7 +286,7 @@ int hwa_ins::ins_coder::decode_data(char* buff, int sz, int& cnt, std::vector<st
             case MPS:
                 break;
             case MPS2:
-                mtmp *= _ts; break;
+                mtmp *= _dt_rec; break;
             case DEG:
             case RPS:
             case RPH:

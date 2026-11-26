@@ -14,6 +14,7 @@
 #include "hwa_fgo_factor_pseudorange_dd.h"
 #include "hwa_fgo_factor_pseudorange_dd_integration.h"
 #include "hwa_fgo_factor_gnss_info.h"
+#include <cstdint>
 
 using namespace hwa_gnss;
 
@@ -232,13 +233,13 @@ namespace hwa_fgo {
 		std::vector<std::pair<std::string, int>> _removed_sats;
 		bool _batch_remove = false;
 		bool _initial_prior = true;
-		std::unordered_map<long, int> amb_idx;
+		std::unordered_map<std::uintptr_t, int> amb_idx;
 		double _gclk_rover, _gclk_base;
 		int _obs_level = 3;
 		Triple _gcrd_base;
 		gnss_model_bias* _gbias_model = nullptr;					                    ///< baise model
 		GNSSInfo* _last_gnss_info = nullptr;                             ///save gnss equ
-		std::unordered_map<long, int> all_parameter_block; /// block to store info of last marginalized parameters
+		std::unordered_map<std::uintptr_t, int> all_parameter_block; /// block to store info of last marginalized parameters
 
 		bool is_first = true;
     };

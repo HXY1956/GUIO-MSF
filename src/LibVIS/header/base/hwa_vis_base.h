@@ -25,6 +25,23 @@ namespace hwa_vis
     typedef std::vector<std::pair<FeatureIDType, vis_feature>> EstimatedPoint;
     CamStateServer imuStateServer2CamStateServer(const CamStateServer& imu_states, const SO3 R_c_i, const Triple t_c_i);
 
+    enum class FailFlag : int {
+        SFM_FAIL = 0,
+        RP_FAIL = 1,
+        VAR_FAIL = 2
+    };
+
+    struct InitializationFrame
+    {
+        double time = 0.0;
+        std::map<FeatureIDType, Eigen::Vector2d> points;
+        std::shared_ptr<hwa_base::IntegrationBase> pre_integration;
+        Eigen::Matrix3d R = Eigen::Matrix3d::Identity(); // body -> world
+        Eigen::Vector3d T = Eigen::Vector3d::Zero();      // camera centre
+        bool is_key_frame = false;
+    };
+    typedef std::map<double, InitializationFrame> InitializationFrameMap;
+
     class vis_base
     {
     public:
@@ -34,6 +51,9 @@ namespace hwa_vis
         void readChisquare_test();
         void PnP(Eigen::Quaterniond& q, Triple& t);
         bool keyframeCheck();
+        // VINS-Mono style decision used only by the FGO visual worker.
+        // true -> MARGIN_OLD, false -> MARGIN_SECOND_NEW.
+        bool keyframeCheckVins(int frame_count, double current_stamp);
         bool checkStaticMotion();
         virtual bool addFeatureObservations();
         void measurementJacobianEX(
@@ -73,11 +93,11 @@ namespace hwa_vis
 
         bool initialStructure();
         bool visualInitialAlign();
-        void RefineGravity(hwa_vis::CamStateServer& camstates, Triple& g, Vector& x);
+        void RefineGravity(InitializationFrameMap& all_image_frame, Triple& g, Vector& x);
         Matrix TangentBasis(Triple& g0);
-        bool LinearAlignment(hwa_vis::CamStateServer& camstates, Triple& g, Vector& x);
-        void solveGyroscopeBias(hwa_vis::CamStateServer& camstates);
-        bool VisualIMUAlignment(hwa_vis::CamStateServer& camstates, Triple& g, Vector& x);
+        bool LinearAlignment(InitializationFrameMap& all_image_frame, Triple& g, Vector& x);
+        void solveGyroscopeBias(InitializationFrameMap& all_image_frame);
+        bool VisualIMUAlignment(InitializationFrameMap& all_image_frame, Triple& g, Vector& x);
         IMG_PATH& get_curr_imgpath() { return imgproc->cur_img_path; }
         const IMG_PATH& get_curr_imgpath() const { return imgproc->cur_img_path; }
 
@@ -136,6 +156,7 @@ namespace hwa_vis
         std::map<int, double> chi_squared_test_table;
         CamStateServer cam_states;
         CamStateServer imu_states;
+        InitializationFrameMap all_image_frame;
         CamState cam_extrinsic;
         MapServer map_server;
         std::vector<Triple> visual_features;
@@ -147,6 +168,11 @@ namespace hwa_vis
         std::vector<CamStateIDType> nonKeyFrameBuffer;
         std::vector<CamStateIDType> KeyFrameBuffer;
         double tracking_rate = 0;
+        // Diagnostics for the VINS-style keyframe decision.
+        double last_vins_parallax_norm = 0.0;
+        double last_vins_parallax_px460 = 0.0;
+        int last_vins_parallax_num = 0;
+        int last_vins_tracked_num = 0;
         SO3 R_cam0_imu;
         Triple t_cam0_imu;
         SE3 T_cam0_imu;
@@ -173,6 +199,7 @@ namespace hwa_vis
         double static_threshold;
         Estimator _Estimator;
         std::unique_ptr<vis_imgproc_base> imgproc;
+        FailFlag fail_flag;
     };
 
     struct SFMFeature

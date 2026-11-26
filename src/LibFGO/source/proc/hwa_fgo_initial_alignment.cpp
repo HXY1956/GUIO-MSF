@@ -48,13 +48,7 @@ namespace hwa_fgo {
             _Meas_Type.insert(MEAS_TYPE::VIS_MEAS);
         }
 
-        // The lidar map lives in ECEF, so its factors may only enter once the
-        // window frame is settled: after the world alignment (VIO_FIRST) or
-        // after the absolute-window refinement (INS_FIRST).  Before that the
-        // frozen map poses would belong to a different frame than the window.
-        if (UseLidar && _coarse_aligned && _vis_factors_active &&
-            lidarworker->_time_valid(insworker->Time()) && lidarworker->load_data() &&
-            lidarworker->timecheck()) {
+        if (UseLidar && _coarse_aligned && _vis_factors_active && lidarworker->_time_valid(insworker->Time()) && lidarworker->load_data() && lidarworker->timecheck()) {
             _Meas_Type.insert(MEAS_TYPE::LIDAR_MEAS);
         }
 
@@ -93,8 +87,11 @@ namespace hwa_fgo {
         startenv = str2startenv(ign->start_env());
         _align_type = ign->align_type();
 
-        // The VIO_FIRST world-frame alignment works with exactly one absolute
-        // source: UWB indoors, GNSS outdoors.
+        if (startenv == START_ENV::INDOOR && UseUwb)
+            _abs_src_for_factors = ABS_ALIGN_UWB;
+        else if (startenv == START_ENV::OUTDOOR && UseGnss)
+            _abs_src_for_factors = ABS_ALIGN_GNSS;
+
         if (_isVioFirst())
         {
             if (startenv == START_ENV::INDOOR && UseUwb)
@@ -150,8 +147,24 @@ namespace hwa_fgo {
             if (_spdlog) SPDLOG_LOGGER_INFO(_spdlog, "gipn_client", "initialize ipn_client filter failed!!! ");
             return false;
         }
-
         this->PreTimeSynchronization();
+
+        const bool local_window_requested = _info()->_local_window;
+        _info()->_local_window = local_window_requested && !UseGnss;
+        if (local_window_requested && UseGnss)
+        {
+            std::cout << "[LOCAL][WARN] <fgo><local_window>true</local_window> "
+                         "is unsupported while GNSS is enabled; staying in ECEF"
+                      << std::endl;
+        }
+        if (_info()->_local_window)
+            std::cout << "[LOCAL] sliding window in local ENU + 4-DoF global "
+                         "block (yaw + anchor); ECEF only through the block"
+                      << std::endl;
+        else
+            std::cout << "[LOCAL] sliding window stays in ECEF (GNSS DD factors "
+                         "are not converted to the local frame yet)"
+                      << std::endl;
 
         if (_init_strategy.empty())
         {
@@ -179,6 +192,7 @@ namespace hwa_fgo {
         std::cerr << "[INIT] strategy=" << _init_strategy
             << " startenv=" << (startenv == OUTDOOR ? "OUTDOOR" : "INDOOR")
             << " UseVis=" << UseVis
+            << " UseLidar=" << UseLidar
             << " UseGnss=" << UseGnss
             << " UseUwb=" << UseUwb << std::endl;
 
@@ -263,6 +277,9 @@ namespace hwa_fgo {
                 break;
 
             insworker->load_data();
+            insworker->ProcessOneEpoch();
+            _getMeas();
+            _processMeasTypes();
 
             if (!_coarse_aligned && align_process())
             {
@@ -270,15 +287,11 @@ namespace hwa_fgo {
                 //merge_init();
             }
 
-            insworker->ProcessOneEpoch();
-            _getMeas();
-            _processMeasTypes();
-
             if (!_coarse_aligned)
             {
                 if (_time_to_margin())
                 {
-                    if (_isVioFirst() && UseVis && _vio_inited)
+                    if (_vio_inited)
                         _vioRelativeWindowStep();
                     else
                         slide_window();
@@ -288,6 +301,9 @@ namespace hwa_fgo {
             }
 
             if (_abs_src == ABS_ALIGN_NONE) {
+                _fine_aligned = true;
+                if (_time_to_margin())
+                    slide_window();
                 return true;
             }
 
@@ -336,7 +352,7 @@ namespace hwa_fgo {
 
         this->marginalizaiton();
         this->slide_window();
-        this->_feedBack();
+        this->feed_back();
 
         first_window_solves++;
 
@@ -371,7 +387,7 @@ namespace hwa_fgo {
 
         this->marginalizaiton();
         this->slide_window();
-        this->_feedBack();
+        this->feed_back();
 
         first_window_solves++;
 
@@ -395,7 +411,7 @@ namespace hwa_fgo {
     {
         this->optimization(false);
         this->slide_window();
-        this->_feedBack();
+        this->feed_back();
         return true;
     }
 
@@ -641,11 +657,38 @@ namespace hwa_fgo {
                 }
 
                 const double D = std::min(acc, std::max(target, 0.0));
-                R = a.R * partial.delta_q.toRotationMatrix();
+
+                // ---- endpoint correction ---------------------------------
+                // The pre-integration is anchored at node a, so integrating it
+                // to the end of the interval reaches a.R * delta_q, which
+                // differs from the optimized b.R by the IMU-factor residual.
+                // Without correcting it the sampled VIO track jumps at every
+                // node, which biases the 4-DOF yaw fit; ramp the residual out
+                // so that both ends of the interval are reproduced exactly.
+                const double alpha =
+                    std::min(std::max((t - a.t) / dur, 0.0), 1.0);
+                const Eigen::Quaterniond q_a(a.R);
+                const Eigen::Quaterniond q_b(b.R);
+                const Eigen::Quaterniond q_full(b.dq.normalized());
+                const Eigen::Quaterniond q_res =
+                    (q_full.conjugate() * q_a.conjugate() * q_b).normalized();
+
+                Eigen::Quaterniond q_out =
+                    q_a * Eigen::Quaterniond(partial.delta_q).normalized() *
+                    Eigen::Quaterniond::Identity().slerp(alpha, q_res);
+                q_out.normalize();
+                R = q_out.toRotationMatrix();
+
+                const Triple p_pred_end = a.P + a.V * dur
+                                          - 0.5 * _info()->_gravity * dur * dur
+                                          + a.R * b.dp;
+                const Triple dp_res = b.P - p_pred_end;
                 P = a.P + a.V * D
                     - 0.5 * _info()->_gravity * D * D
-                    + a.R * partial.delta_p;
-                V = a.V - _info()->_gravity * D + a.R * partial.delta_v;
+                    + a.R * partial.delta_p
+                    + alpha * dp_res;
+                V = a.V - _info()->_gravity * D + a.R * partial.delta_v
+                    + alpha * (b.V - (a.V - _info()->_gravity * dur + a.R * b.dv));
             }
             else
             {

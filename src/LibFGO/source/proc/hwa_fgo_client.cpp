@@ -1,4 +1,6 @@
 #include "hwa_fgo_client.h"
+#include "hwa_base_posetrans.h"   // base_att_trans::m2att for the .pg attitude
+#include <cstdlib>                // std::getenv for the A/B switches below
 #include <fstream>
 using namespace hwa_set;
 using namespace hwa_gnss;
@@ -7,6 +9,56 @@ using namespace hwa_vis;
 using namespace std;
 
 namespace hwa_fgo {
+    namespace {
+        inline bool solverProducedSolution(const ceres::Solver::Summary& s)
+        {
+            return s.termination_type != ceres::FAILURE &&
+                   s.termination_type != ceres::USER_FAILURE;
+        }
+
+        const int kCeresSolveThreads = 4;
+        const bool kAlsoRaiseGlobalBlasThreads = true;
+
+#if defined(EIGEN_USE_BLAS)
+        extern "C" int  openblas_get_num_threads(void);
+        extern "C" void openblas_set_num_threads(int);
+#endif
+
+        struct scoped_solve_threads {
+            int eigen_threads_before;
+#if defined(EIGEN_USE_BLAS)
+            int blas_threads_before;
+#endif
+            explicit scoped_solve_threads(int n) {
+                if (!kAlsoRaiseGlobalBlasThreads) return;
+                eigen_threads_before = Eigen::nbThreads();
+                Eigen::setNbThreads(n);
+#if defined(EIGEN_USE_BLAS)
+                blas_threads_before = openblas_get_num_threads();
+                openblas_set_num_threads(n);
+#endif
+            }
+            ~scoped_solve_threads() {
+                if (!kAlsoRaiseGlobalBlasThreads) return;
+                Eigen::setNbThreads(eigen_threads_before);
+#if defined(EIGEN_USE_BLAS)
+                openblas_set_num_threads(blas_threads_before);
+#endif
+            }
+        };
+
+        inline void reportSolveCost(const ceres::Solver::Summary& s, int threads_given)
+        {
+            std::cout << "[FGO][solve] jac=" << int(1000.0 * s.jacobian_evaluation_time_in_seconds)
+                << " lin=" << int(1000.0 * s.linear_solver_time_in_seconds)
+                << " res=" << int(1000.0 * s.residual_evaluation_time_in_seconds)
+                << " ms | threads=" << threads_given << "/" << s.num_threads_used
+                << " (lin " << s.num_linear_solver_threads_used << ")"
+                << " | params=" << s.num_parameters << " residuals=" << s.num_residuals
+                << " | iters=" << s.iterations.size() << std::endl;
+        }
+    }
+
     // ================================================================
     // fgo_workers : shared workers + estimation primitives
     // ================================================================
@@ -25,9 +77,7 @@ namespace hwa_fgo {
         UseHgt = dynamic_cast<set_ign*>(gset.get())->Hgt();
 
         baseworker = baseprocesser(gset, spdlog, site, _beg, _end);
-
-        margworker = std::make_unique<margprocesser>(baseworker);
-        all_workers.push_back(margworker.get());
+        baseworker.info()->_vins_gauge_enabled = UseVis && !UseUwb && !UseGnss;
 
         if (UseIns) {
             insworker = std::make_unique<insprocesser>(baseworker, data->operator[](base_data::ID_TYPE::IMUDATA));
@@ -65,10 +115,9 @@ namespace hwa_fgo {
             all_workers.push_back(nhcworker.get());
         }
 
-        // A map keyframe has to be stored in the corrected (pose-graph) frame.
-        // The pose graph lives here, so the lidar worker gets a query for the
-        // 4DoF correction of an epoch: that keeps new entries in sync without
-        // re-matching the whole map after every keyframe insertion.
+        margworker = std::make_unique<margprocesser>(baseworker);
+        all_workers.push_back(margworker.get());
+
         if (UseLidar && lidarworker && UseVis &&
             visworker.find(0) != visworker.end() && visworker[0])
         {
@@ -78,6 +127,37 @@ namespace hwa_fgo {
                     return vp->getPoseGraphCorrectionAt(t, dR, dt);
                 });
         }
+
+        if (UseVis && visworker.find(0) != visworker.end() && visworker[0])
+        {
+            visworker[0]->setAbsolutePositionProvider(
+                [this](double t, Eigen::Vector3d& pos, double& sigma) {
+                    return _sampleAbsolutePosition(t, pos, sigma);
+                });
+        }
+    }
+
+    bool fgo_workers::_sampleAbsolutePosition(double t, Eigen::Vector3d& pos,
+                                             double& sigma)
+    {
+        if (_abs_src_for_factors == ABS_ALIGN_NONE || !insworker)
+            return false;
+
+        const base_time target(insworker->Time().gwk(), t);
+        Triple p;
+        double epoch = 0.0;
+        bool ok = false;
+
+        if (_abs_src_for_factors == ABS_ALIGN_UWB && UseUwb && uwbworker)
+            ok = uwbworker->sampleAbsPosition(target, p, sigma, epoch);
+        else if (_abs_src_for_factors == ABS_ALIGN_GNSS && UseGnss && gnssworker)
+            ok = gnssworker->sampleAbsPosition(target, p, sigma, epoch);
+
+        if (!ok)
+            return false;
+
+        pos = p;
+        return true;
     }
 
     void fgo_workers::_vector_to_double() {
@@ -110,16 +190,21 @@ namespace hwa_fgo {
             }
 
             ceres::Solver::Options options;
-            options.minimizer_progress_to_stdout = true;
+            options.minimizer_progress_to_stdout = false;
             options.linear_solver_type = ceres::DENSE_SCHUR;
             options.trust_region_strategy_type =
                 high_effort ? ceres::LEVENBERG_MARQUARDT : ceres::DOGLEG;
-            options.max_num_iterations = high_effort ? 30 : 5;
-            //options.num_threads = std::thread::hardware_concurrency();
+            options.max_num_iterations = high_effort ? 30 : 8;
+            //options.num_threads = kCeresSolveThreads;   // scoped, see above
             ceres::Solver::Summary summary;
-            ceres::Solve(options, &problem, &summary);
+            {
+                //scoped_solve_threads solve_threads(kCeresSolveThreads);
+                ceres::Solve(options, &problem, &summary);
+            }
+            reportSolveCost(summary, options.num_threads);
             std::cout << summary.BriefReport() << endl;
-            converged = summary.termination_type == ceres::CONVERGENCE;
+            std::cout << "Termination: " << summary.message << endl;
+            converged = solverProducedSolution(summary);
 
             gnssworker->_posteriori_test(problem);
 
@@ -144,22 +229,31 @@ namespace hwa_fgo {
         }
         TicToc t_opt;
         ceres::Solver::Options options;
+
         options.minimizer_progress_to_stdout = true;
         options.linear_solver_type = ceres::DENSE_SCHUR;
         options.trust_region_strategy_type =
             high_effort ? ceres::LEVENBERG_MARQUARDT : ceres::DOGLEG;
-        //options.max_solver_time_in_seconds = high_effort ? 0.0 : 0.05;
-        options.max_num_iterations = high_effort ? 30 : 8;
-        //options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
-        //options.use_nonmonotonic_steps = false;
-        //options.min_trust_region_radius = options.max_trust_region_radius = 1e6;
+
+        // options.max_num_iterations = high_effort ? 30 : 8;
+        //options.num_threads = kCeresSolveThreads;
+        if(_info()->_margin_flag == fgo_info::MARGIN_OLD)
+            options.max_solver_time_in_seconds = 0.04 * 4.0 / 5.0;
+        else
+            options.max_solver_time_in_seconds = 0.04;
+
+
+        if(!_info()->_local_window)
+            options.parameter_tolerance = 1e-12;
 
         ceres::Solver::Summary summary;
         ceres::Solve(options, &problem, &summary);
+
         std::cout << summary.BriefReport() << endl;
         std::cout << "Optimization SPENT: " << t_opt.toc() << "\n";
+        reportSolveCost(summary, options.num_threads);
 
-        return summary.termination_type == ceres::CONVERGENCE;
+        return solverProducedSolution(summary);
     }
 
     void fgo_workers::uwbPosteriorOptimization() {
@@ -184,7 +278,7 @@ namespace hwa_fgo {
 
         bool converged = false;
 
-        if (UseGnss && gnssworker && gnssworker->is_last_node())
+        if (UseGnss && gnssworker->is_last_node())
             converged = gnssOutlierLoop(high_effort);
         else
             converged = solveProblem(high_effort);
@@ -193,9 +287,11 @@ namespace hwa_fgo {
 
         _double_to_vector();
 
-        if (UseVis) visworker[0]->updatePoseGraph();
-
-        _syncLidarMapFromPoseGraph();
+        if (UseVis && _fine_aligned) {
+            visworker[0]->updatePoseGraph();
+            _syncLidarMapFromPoseGraph();
+            _updateVisualFeatureMapView();
+        }
 
         return converged;
     }
@@ -226,12 +322,50 @@ namespace hwa_fgo {
             in.push_back(m);
         }
 
-        lidarworker->updateMapCorrections(in);
+        const size_t changed = lidarworker->updateMapCorrections(in);
+
+        if (changed > 0 && insworker)
+        {
+            const double now = insworker->Time().sow() + insworker->Time().dsec();
+            if (_lidar_map_display_t < 0.0 || (now - _lidar_map_display_t) > 1.0)
+            {
+                _lidar_map_display_t = now;
+                lidarworker->requestMapDisplayRefresh();
+            }
+        }
     }
 
-    void fgo_workers::marginalizaiton() {
+    void fgo_workers::_updateVisualFeatureMapView()
+    {
+        if (!UseVis || visworker.find(0) == visworker.end() || !visworker[0] || !insworker)
+            return;
+
+        std::vector<std::pair<double, Eigen::Vector3d>> live;
+        std::vector<std::pair<double, Eigen::Vector3d>> all;
+        bool replace = false;
+        visworker[0]->collectVisualFeatureMap(live, all, replace);
+
+        if (replace)
+            insworker->ReplaceVisualFeatureMapView(all);
+        else if (!live.empty())
+            insworker->UpdateVisualFeatureMapView(live);
+
+        static long vis_map_view_tick = 0;
+        if (++vis_map_view_tick % 100 == 0)
+        {
+            std::cout << "[VIS][view] visual feature map: window=" << live.size();
+            if (replace)
+                std::cout << " (full re-send after pose-graph correction: "
+                          << all.size() << " landmarks)";
+            std::cout << std::endl;
+        }
+    }
+
+    bool fgo_workers::marginalizaiton() {
 
         margworker->reset();
+
+        _vector_to_double();
 
         for (auto worker : all_workers) {
             if (_factorsEnabled(worker))
@@ -239,27 +373,17 @@ namespace hwa_fgo {
         }
 
         margworker->ProcessOneEpoch();
+
+        return 1;
     }
 
     void fgo_workers::slide_window() {
-        // The INS worker is the one that actually shifts the window arrays and
-        // it runs before the lidar worker, so hand the pose of the keyframe
-        // that is about to leave to the lidar processor first (the global map
-        // needs it to place that keyframe's cloud).
-        //
-        // fgo_info::slide_window() only moves the arrays when the window is
-        // exactly full, so the lidar worker is only told to slide in that case.
-        const bool window_shifts = _info() &&
-            _info()->rover_count == _info()->_window_size;
-        if (UseLidar && lidarworker && window_shifts)
-            lidarworker->setLeavingKeyframePose(_info()->_Rs[0], _info()->_Ps[0]);
-
         for (auto worker : all_workers) {
             worker->slide_window();
         }
     }
 
-    void fgo_workers::_feedBack() {
+    void fgo_workers::feed_back() {
         base_posdata::data_pos _pos;
         _pos.pos = Triple::Zero();
         bool robustflag = false;
@@ -315,16 +439,7 @@ namespace hwa_fgo {
             case LIDAR_MEAS:
             {
                 TicToc t_lidar;
-                // Attach the sweep to the most recent vision keyframe node,
-                // exactly like the UWB range factors do.
-                int lidar_vis_node = -1;
-                double lidar_vis_time = -1.0;
-                if (UseVis && visworker.find(0) != visworker.end() && visworker[0])
-                {
-                    lidar_vis_node = visworker[0]->currentPGNodeIndex();
-                    lidar_vis_time = visworker[0]->dTime();
-                }
-                irc = lidarworker->ProcessOneEpoch(lidar_vis_node, lidar_vis_time);
+                irc = lidarworker->ProcessOneEpoch();
                 double time = lidarworker->dTime();
                 std::cout << std::fixed << std::setprecision(3) << time << " LIDAR SPENT: " << t_lidar.toc() << "\n";
                 break;
@@ -397,9 +512,6 @@ namespace hwa_fgo{
     {
         TicToc t_total;
 
-        // Everything initialization-related (worker init, time
-        // synchronization, coarse alignment and the INS_FIRST absolute-window
-        // refinement) is finished here, before the tracking loop starts.
         if (!this->initializeSystem())
         {
             if (!running.load())
@@ -410,8 +522,7 @@ namespace hwa_fgo{
             return -1;
         }
 
-        std::cout << "[TRACK] initialization complete; starting trajectory "
-                     "estimation loop" << std::endl;
+        std::cout << "[TRACK] initialization complete; starting trajectory estimation loop" << std::endl;
 
         while (running.load())
         {
@@ -421,37 +532,24 @@ namespace hwa_fgo{
             insworker->load_data();
             insworker->ProcessOneEpoch();
 
-            this->_getMeas();
-            this->_processMeasTypes();
+            _getMeas();
+            _processMeasTypes();
 
-            if (!_Meas_Type.empty() && new_node() && _time_to_margin()) {
+            if (!_Meas_Type.empty() && _time_to_margin()) {
 
                 TicToc t_opt;
-                this->optimization(false);
-                this->marginalizaiton();
-                this->slide_window();
-                this->_feedBack();
-                this->reset();
-                this->write2file();
+                optimization();
+                marginalizaiton();
+                slide_window();
+                feed_back();
+                write2file();
                 std::cout << "Total SPENT: " << t_opt.toc() << "\n";
             }
 
-            if (_Meas_Type.size()) {
+            if (!_Meas_Type.empty()) {
 
                 if (UseGnss)
                     gnssworker->_prt_port(insworker->Time());
-
-                insworker->UpdateViewer();
-
-                // Incremental lidar global-map preview: the lidar worker queues
-                // every '_map_display_period'-th map keyframe, here it is handed
-                // to the viewer (which colours it by height).
-                if (UseLidar && lidarworker)
-                {
-                    std::vector<Triple> map_cloud;
-                    if (lidarworker->takeMapDisplayCloud(map_cloud))
-                        insworker->UpdateLidarMapView(map_cloud);
-                }
 
                 if (UseVis)
                 {
@@ -459,6 +557,24 @@ namespace hwa_fgo{
                     std::vector<std::pair<int, int>> pg_loops;
                     visworker[0]->getPoseGraphPath(pg_pos, pg_loops);
                     insworker->UpdatePoseGraphView(pg_pos, pg_loops);
+                }
+                insworker->UpdateViewer();
+
+                if (UseLidar && lidarworker)
+                {
+                    std::vector<Triple> map_cloud;
+                    bool replace = false;
+                    if (lidarworker->takeMapDisplayCloud(map_cloud, replace))
+                    {
+                        if (replace)
+                        {
+                            insworker->ReplaceLidarMapView(map_cloud);
+                        }
+                        else
+                        {
+                            insworker->UpdateLidarMapView(map_cloud);
+                        }
+                    }
                 }
 
                 double percent = insworker->Time().diff(insworker->_beg()) / insworker->_end().diff(insworker->_beg()) * 100.0;
@@ -470,6 +586,7 @@ namespace hwa_fgo{
 
         this->writePoseGraphFinalFile();
         this->writeLidarMapFinalFile();
+        running.store(false);
 
         return 1;
     }
@@ -484,10 +601,6 @@ namespace hwa_fgo{
             return;
         }
 
-        // writePoseGraphFinalFile() already drained and stopped the pose-graph
-        // worker, so its final optimized poses are available here.  Re-merge
-        // the map with them before writing, otherwise a late loop closure would
-        // be missing from the output.
         _syncLidarMapFromPoseGraph(true);
 
         std::cout << "[MAP] finalizing global map: " << lidarworker->mapKeyframeCount()
@@ -502,15 +615,17 @@ namespace hwa_fgo{
         if (!UseVis || visworker.find(0) == visworker.end() || !visworker[0])
             return;
 
-        if (!visworker[0]->loop_closure(0))
+        std::vector<hwa_pg::PGKeyframePose> poses;
+        if (!visworker[0]->getPoseGraphFinalPoses(poses) || poses.empty())
             return;
 
-        std::vector<std::pair<double, Eigen::Vector3d>> rows;
-        if (!visworker[0]->getPoseGraphFinalTrajectory(rows) || rows.empty())
-            return;
+        Eigen::Matrix3d C_e2l = Eigen::Matrix3d::Identity();
+        Eigen::Vector3d p0 = Eigen::Vector3d::Zero();
+        const bool have_frame = visworker[0]->getPoseGraphLocalFrame(C_e2l, p0);
+        if (!have_frame)
+            std::cout << "[PG][WARN] local frame not initialised: .pg attitude "
+                         "columns are written as 0" << std::endl;
 
-        // Derive the pose-graph output file from the INS (.ins) trajectory
-        // file: "<ins file without .ins>.pg" in the same directory.
         std::string pg_path = "pose_graph_result.pg";
         std::string ins_path = insworker ? insworker->output_ins_path() : std::string();
         if (!ins_path.empty()) {
@@ -526,22 +641,38 @@ namespace hwa_fgo{
             return;
         }
 
-        // Same column format as ins_obj::prt_sins (fixed width 18), but only
-        // time + XYZ (ECEF) are written. Time keeps its fractional part so the
-        // sub-second keyframes are distinguishable.
         ofs << std::fixed;
-        for (const auto& r : rows) {
-            ofs << std::setprecision(4) << std::setw(18) << r.first
-                << std::setprecision(3)
-                << std::setw(18) << r.second(0)
-                << std::setw(18) << r.second(1)
-                << std::setw(18) << r.second(2)
+        for (const auto& kf : poses) {
+            ofs << std::setprecision(3) << std::setw(18) << kf.time
+                << std::setw(18) << kf.pos(0)
+                << std::setw(18) << kf.pos(1)
+                << std::setw(18) << kf.pos(2);
+
+            ofs << std::setprecision(3)
+                << std::setw(10) << 0.0
+                << std::setw(10) << 0.0
+                << std::setw(10) << 0.0;
+
+            double att_p = 0.0, att_r = 0.0, att_y = 0.0;
+            if (have_frame) {
+                const Eigen::Matrix3d Cnb = C_e2l * kf.rot;      // n <- b
+                const Triple att = hwa_base::base_att_trans::m2att(Cnb);
+                att_p = att(0) / glv.deg;
+                att_r = att(1) / glv.deg;
+                att_y = att(2) / glv.deg;
+                // att_y = -att(2) / glv.deg;
+            }
+            ofs << std::setprecision(4)
+                << std::setw(10) << att_p
+                << std::setw(10) << att_r
+                << std::setw(10) << att_y
                 << "\n";
         }
         ofs.close();
 
         std::cout << "[PG] pose-graph final result written: " << pg_path
-                  << " (" << rows.size() << " keyframes)" << std::endl;
+                  << " (" << poses.size() << " keyframes, attitude "
+                  << (have_frame ? "on" : "OFF") << ")" << std::endl;
     }
 
     void fgo_client::controlThread()

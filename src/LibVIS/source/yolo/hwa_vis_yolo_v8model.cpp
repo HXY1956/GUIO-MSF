@@ -24,7 +24,12 @@ vis_yolo_v8ov::vis_yolo_v8ov(hwa_set::set_base* _gset, const char* target)
 void vis_yolo_v8ov::preprocess(const cv::Mat& img, cv::Mat& out) {
     cv::Mat bgr;
     cv::cvtColor(img, bgr, cv::COLOR_GRAY2BGR);
+#if CV_VERSION_MAJOR >= 4
     cv::dnn::blobFromImage(bgr, out, 1.0 / 255.0, input_size, cv::Scalar(), true, false, CV_32F);
+#else
+    // OpenCV 3.4 has no ddepth parameter; the blob is CV_32F by default.
+    cv::dnn::blobFromImage(bgr, out, 1.0 / 255.0, input_size, cv::Scalar(), true, false);
+#endif
 }
 
 std::vector<Detection> vis_yolo_v8ov::detect(const cv::Mat& frame) {

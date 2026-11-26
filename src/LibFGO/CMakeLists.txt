@@ -1,4 +1,8 @@
 # === FGO 静态库 ===
+# NOTE: source/factor/*.cpp is collected with file(GLOB_RECURSE ...), so when a
+# new factor file is added (e.g. hwa_fgo_factor_feature_projection_right.cpp for
+# the stereo right-camera reprojection) this file must be touched so that CMake
+# re-runs the glob during `cmake --build`.
 set(file_fold
 base
 sensor

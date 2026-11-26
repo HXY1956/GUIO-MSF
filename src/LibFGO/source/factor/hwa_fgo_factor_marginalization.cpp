@@ -1,6 +1,7 @@
 #include "hwa_fgo_factor_marginalization.h"
 #include "hwa_base_timecost.h"
 #include "iomanip"
+#include <iostream>
 
 namespace hwa_fgo
 {
@@ -55,7 +56,7 @@ namespace hwa_fgo
 	MarginalizationInfo::~MarginalizationInfo()
 	{
 		for (auto it = parameter_block_data.begin(); it != parameter_block_data.end(); ++it)
-			delete it->second;
+			delete[] it->second;
 
 		for (int i = 0; i < (int)factors.size(); i++)
 		{
@@ -80,13 +81,13 @@ namespace hwa_fgo
 		{
 			double *addr = parameter_blocks[i];
 			int size = parameter_block_sizes[i];
-			parameter_block_size[reinterpret_cast<long>(addr)] = size;
+			parameter_block_size[reinterpret_cast<std::uintptr_t>(addr)] = size;
 		}
 
 		for (int i = 0; i < static_cast<int>(residual_block_info->drop_set.size()); i++)
 		{
 			double *addr = parameter_blocks[residual_block_info->drop_set[i]];
-			parameter_block_idx[reinterpret_cast<long>(addr)] = 0;
+			parameter_block_idx[reinterpret_cast<std::uintptr_t>(addr)] = 0;
 		}
 	}
 
@@ -99,7 +100,7 @@ namespace hwa_fgo
 			std::vector<int> block_sizes = it->cost_function->parameter_block_sizes();
 			for (int i = 0; i < static_cast<int>(block_sizes.size()); i++)
 			{
-				long addr = reinterpret_cast<long>(it->parameter_blocks[i]);
+				std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i]);
 				int size = block_sizes[i];
 				if (parameter_block_data.find(addr) == parameter_block_data.end())
 				{
@@ -138,15 +139,15 @@ namespace hwa_fgo
 		{
 			for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
 			{
-				int idx_i = p->parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[i])];
-				int size_i = p->parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])];
+				int idx_i = p->parameter_block_idx[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
+				int size_i = p->parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[i])];
 				if (size_i == 7)
 					size_i = 6;
 				Matrix jacobian_i = it->jacobians[i].leftCols(size_i);
 				for (int j = i; j < static_cast<int>(it->parameter_blocks.size()); j++)
 				{
-					int idx_j = p->parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[j])];
-					int size_j = p->parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[j])];
+					int idx_j = p->parameter_block_idx[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[j])];
+					int size_j = p->parameter_block_size[reinterpret_cast<std::uintptr_t>(it->parameter_blocks[j])];
 					if (size_j == 7)
 						size_j = 6;
 					Matrix jacobian_j = it->jacobians[j].leftCols(size_j);
@@ -274,13 +275,15 @@ namespace hwa_fgo
 		//	throw std::runtime_error("Matrix Amm is not positive definite or is singular.");
 		//}
 
-		double eps = 1e-6;
-		Matrix Amm_damped = Amm;
-		Amm_damped.diagonal().array() += eps;
+		Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> saes(Amm);
+		Eigen::MatrixXd Amm_inv = saes.eigenvectors() * Eigen::VectorXd((saes.eigenvalues().array() > eps).select(saes.eigenvalues().array().inverse(), 0)).asDiagonal() * saes.eigenvectors().transpose();
 
-		Eigen::LLT<Matrix> llt(Amm_damped);
+		//Matrix Amm_damped = Amm;
+		//Amm_damped.diagonal().array() += eps;
 
-		Matrix Amm_inv = llt.solve(Matrix::Identity(m, m));
+		//Eigen::LLT<Matrix> llt(Amm_damped);
+
+		//Matrix Amm_inv = llt.solve(Matrix::Identity(m, m));
 
 		t_step.tic();
 		Vector bmm = b.segment(0, m);
@@ -391,8 +394,13 @@ namespace hwa_fgo
 		//std::cout << linearized_residuals.format(fmt) << std::endl;
 	}
 
-	std::vector<double *> MarginalizationInfo::getParameterBlocks(std::map<long, double *> &addr_shift)
+	std::vector<double *> MarginalizationInfo::getParameterBlocks(std::map<std::uintptr_t, double *> &addr_shift)
 	{
+		if (!valid)
+		{
+			std::cerr << "[MARG][ERROR] invalid marginalization before parameter-block mapping" << std::endl;
+			return {};
+		}
 		std::vector<double *> keep_block_addr;
 		keep_block_size.clear();
 		keep_block_idx.clear();
@@ -402,17 +410,38 @@ namespace hwa_fgo
 		{
 			if (it.second >= m)
 			{
-				keep_block_size.push_back(parameter_block_size[it.first]);
-				keep_block_idx.push_back(parameter_block_idx[it.first]);
-				keep_block_data.push_back(parameter_block_data[it.first]);
-				keep_block_addr.push_back(addr_shift[it.first]);                                                                                                                                                         
+				const auto size_it = parameter_block_size.find(it.first);
+				const auto data_it = parameter_block_data.find(it.first);
+				const auto shift_it = addr_shift.find(it.first);
+				if (size_it == parameter_block_size.end() ||
+					data_it == parameter_block_data.end() ||
+					shift_it == addr_shift.end() ||
+					shift_it->second == nullptr)
+				{
+					valid = false;
+					std::cerr << "[MARG][ERROR] incomplete parameter-block mapping: key=0x"
+						<< std::hex << it.first << std::dec
+						<< " size=" << (size_it != parameter_block_size.end())
+						<< " data=" << (data_it != parameter_block_data.end())
+						<< " shift=" << (shift_it != addr_shift.end())
+						<< " target=" << (shift_it != addr_shift.end() && shift_it->second != nullptr)
+						<< std::endl;
+					keep_block_addr.clear();
+					keep_block_size.clear();
+					keep_block_idx.clear();
+					keep_block_data.clear();
+					return {};
+				}
+				keep_block_size.push_back(size_it->second);
+				keep_block_idx.push_back(it.second);
+				keep_block_data.push_back(data_it->second);
+				keep_block_addr.push_back(shift_it->second);
 			}
-		}                         
+		}
 		sum_block_size = std::accumulate(std::begin(keep_block_size), std::end(keep_block_size), 0);
 
-		return keep_block_addr;                    
+		return keep_block_addr;
 	}
-
 	MarginalizationFactor::MarginalizationFactor(MarginalizationInfo* _marginalization_info) :marginalization_info(_marginalization_info)
 	{
 		//int cnt = 0;
@@ -431,9 +460,9 @@ namespace hwa_fgo
 		//for (int i = 0; i < static_cast<int>(keep_block_size.size()); i++)
 		//{
 		//    //printf("unsigned %x\n", reinterpret_cast<unsigned long>(parameters[i]));
-		//    //printf("signed %x\n", reinterpret_cast<long>(parameters[i]));
-		//printf("jacobian %x\n", reinterpret_cast<long>(jacobians));
-		//printf("residual %x\n", reinterpret_cast<long>(residuals));
+		//    //printf("signed %x\n", reinterpret_cast<std::uintptr_t>(parameters[i]));
+		//printf("jacobian %x\n", reinterpret_cast<std::uintptr_t>(jacobians));
+		//printf("residual %x\n", reinterpret_cast<std::uintptr_t>(residuals));
 		//}
 		int n = marginalization_info->n;
 		int m = marginalization_info->m;

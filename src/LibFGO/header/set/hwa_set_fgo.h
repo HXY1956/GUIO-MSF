@@ -25,6 +25,7 @@ namespace hwa_set
         double relative_pos_var();
         double relative_rot_var();
         int window_size();
+        bool local_window();
 
     private:
         double _pixel_error = 1.0;				///< error of pixel
@@ -36,6 +37,7 @@ namespace hwa_set
         double _relative_pos_var = 0.1;			///< relative position variance
         double _relative_rot_var = 0.001;			///< relative rotation variance		
         int _window_size = 10;
+        bool _local_window = false;              ///< optimize the sliding window in a local ENU frame
     };
 }
 #endif

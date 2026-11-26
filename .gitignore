@@ -374,3 +374,14 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Project whitelist
+# Ignore everything, then allow only the project source, XML configs,
+# CMake definitions, and the ignore file itself.
+/*
+!/.gitignore
+!/CMakeLists.txt
+!/src/
+!/src/**
+!/xml/
+!/xml/**

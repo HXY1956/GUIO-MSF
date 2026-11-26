@@ -108,6 +108,7 @@ void hwa_vis::vis_usb_reader<MatType>::Ishow_thread() {
             cv::resize(frame_copy, small_frame, cv::Size(), scale, scale);
             cv::imshow(deviceName_, small_frame);
         }
+#ifdef VIS_WITH_CUDA
         else if constexpr (std::is_same_v<MatType, cv::cuda::GpuMat>) {
             cv::Mat frame_cpu;
             cv::Mat small_frame;
@@ -115,6 +116,7 @@ void hwa_vis::vis_usb_reader<MatType>::Ishow_thread() {
             cv::resize(frame_cpu, small_frame, cv::Size(), scale, scale);
             cv::imshow(deviceName_, small_frame);
         }
+#endif
         cv::waitKey(1);
     }
 }
@@ -142,6 +144,7 @@ void hwa_vis::vis_usb_reader<MatType>::Iwrite_thread() {
                 WritingCounter++;
             }
         }
+#ifdef VIS_WITH_CUDA
         else if constexpr (std::is_same_v<MatType, cv::cuda::GpuMat>) {
             cv::Mat left_cpu, right_cpu;
             image_pair.first.download(left_cpu);
@@ -155,6 +158,7 @@ void hwa_vis::vis_usb_reader<MatType>::Iwrite_thread() {
                 WritingCounter++;
             }
         }
+#endif
     }
 }
 
@@ -206,4 +210,6 @@ void hwa_vis::vis_usb_reader<MatType>::Iclear() {
 }
 
 template class hwa_vis::vis_usb_reader<cv::Mat>;
+#ifdef VIS_WITH_CUDA
 template class hwa_vis::vis_usb_reader<cv::cuda::GpuMat>;
+#endif

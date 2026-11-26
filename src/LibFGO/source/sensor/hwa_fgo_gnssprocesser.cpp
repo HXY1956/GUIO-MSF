@@ -1265,8 +1265,8 @@ namespace hwa_fgo {
 					{
 						PseudorangeDDINGFactor* pinsf = new PseudorangeDDINGFactor(dd_iter.time, base_rover_site, param_iter->second, DD_sat_data, _gbias_model, freq_band, lever);
 						GNSSResidualBlockInfo* residual_block_info = new GNSSResidualBlockInfo(pinsf, NULL, vector<double*> {_fgo_info->_para_pose[_node_index]});
-						map<long, vector<int>> para_index;
-						para_index[reinterpret_cast<long>(_fgo_info->_para_pose[_node_index])] = pose_para_col_index[0];
+						map<std::uintptr_t, vector<int>> para_index;
+						para_index[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_pose[_node_index])] = pose_para_col_index[0];
 						gnss_info->addResidualBlockInfo(residual_block_info, para_index);
 					}
 					//if (obstype == GOBSTYPE::TYPE_L)
@@ -1293,13 +1293,13 @@ namespace hwa_fgo {
 					//			_parameter_blocks.push_back(_para_amb[amb_id]);
 					//		}
 					//	}
-					//	map<long, vector<int>> para_index;
+					//	map<std::uintptr_t, vector<int>> para_index;
 					//	//cout << "para_col_index: " << para_col_index.size() << " id1: " << _rover_count + 1+ id1 << " id2: " << _rover_count + 1+id2 << endl;
 					//	double* addr1 = _para_amb[amb_id12[0]];
 					//	double* addr2 = _para_amb[amb_id12[1]];
-					//	para_index[reinterpret_cast<long>(_para_pose[_node_index])] = pose_para_col_index[0];
-					//	para_index[reinterpret_cast<long>(addr1)] = vector<int>{ amb_col_id[amb_id12[0]] };
-					//	para_index[reinterpret_cast<long>(addr2)] = vector<int>{ amb_col_id[amb_id12[1]] };
+					//	para_index[reinterpret_cast<std::uintptr_t>(_para_pose[_node_index])] = pose_para_col_index[0];
+					//	para_index[reinterpret_cast<std::uintptr_t>(addr1)] = vector<int>{ amb_col_id[amb_id12[0]] };
+					//	para_index[reinterpret_cast<std::uintptr_t>(addr2)] = vector<int>{ amb_col_id[amb_id12[1]] };
 					//	CarrierphaseDDINGFactor* linsf = new CarrierphaseDDINGFactor(dd_iter.time, base_rover_site, param_iter->second, DD_sat_data, _gbias_model, freq_band, lever);
 					//	GNSSResidualBlockInfo* residual_block_info = new GNSSResidualBlockInfo(linsf, NULL, vector<double*> {_para_pose[_node_index], _para_amb[amb_id12[0]], _para_amb[amb_id12[1]]});
 					//	gnss_info->addResidualBlockInfo(residual_block_info, para_index);
@@ -1536,17 +1536,19 @@ namespace hwa_fgo {
 
 	void gnssprocesser::_addMarginInfo() {
 
-		if (!_fgo_info->time_to_margin()) return;
+		const int drop = _fgo_info->_margin_flag == fgo_info::MARGIN_SECOND_NEW
+			? _fgo_info->_margin_drop_index : 0;
+		const auto& node_index = _node_index_copy();
+		for (int i = 0; i < static_cast<int>(node_index.size()) &&
+			i < static_cast<int>(_vDD_msg.size()); ++i)
+		{
+			if (node_index[i] != drop || _vDD_msg[i].empty()) continue;
+			std::vector<DDEquMsg> dd_msg = _vDD_msg[i];
+			const base_time crt = dd_msg.begin()->time;
+			auto base_iter = _map_basedata.find(crt);
+			auto param_iter = _map_param.find(crt);
+			if (base_iter == _map_basedata.end() || param_iter == _map_param.end()) continue;
 
-		if (_node_index_copy().size() == 0) return;
-		int first_obs_node = _node_index_copy()[0];
-		if (first_obs_node != 0) return;
-
-		std::vector<DDEquMsg> dd_msg = _vDD_msg[0];
-		base_time crt = dd_msg.begin()->time;
-		std::map<base_time, vector<gnss_data_sats>>::const_iterator base_iter = _map_basedata.find(crt);
-		std::map<base_time, base_allpar>::const_iterator param_iter = _map_param.find(crt);
-		if (base_iter != _map_basedata.end() && param_iter != _map_param.end()) {
 			for (auto& dd_iter : dd_msg)
 			{
 				if (!_get_DD_data(dd_iter, base_iter->second)) continue;
@@ -1556,59 +1558,52 @@ namespace hwa_fgo {
 				DD_sat_data.push_back(make_pair(dd_iter.base_ref_sat, dd_iter.rover_ref_sat));
 				DD_sat_data.push_back(make_pair(dd_iter.base_nonref_sat, dd_iter.rover_nonref_sat));
 
-				GOBSTYPE  obstype = dd_iter.obs_type;
-				if (obstype == GOBSTYPE::TYPE_C)
+				if (dd_iter.obs_type == GOBSTYPE::TYPE_C)
 				{
-					PseudorangeDDINGFactor* pinsf = new PseudorangeDDINGFactor(dd_iter.time, base_rover_site, param_iter->second, DD_sat_data, _gbias_model, freq_band, lever);
-					ResidualBlockInfo* residual_block_info = new ResidualBlockInfo(pinsf, NULL, vector<double*>{_fgo_info->_para_pose[0]}, vector<int>{0});
-					_fgo_info->marginalization_info->addResidualBlockInfo(residual_block_info);
+					PseudorangeDDINGFactor* f = new PseudorangeDDINGFactor(dd_iter.time, base_rover_site, param_iter->second, DD_sat_data, _gbias_model, freq_band, lever);
+					_fgo_info->marginalization_info->addResidualBlockInfo(new ResidualBlockInfo(
+						f, NULL, vector<double*>{_fgo_info->_para_pose[drop]}, vector<int>{0}));
 				}
-				if (obstype == GOBSTYPE::TYPE_L)
+				else if (dd_iter.obs_type == GOBSTYPE::TYPE_L)
 				{
-					int id1, id2;
-					id1 = _amb_manager->getAmbSearchIndex(make_pair(dd_iter.ref_sat_global_id, dd_iter.freq));
-					id2 = _amb_manager->getAmbSearchIndex(make_pair(dd_iter.nonref_sat_global_id, dd_iter.freq));
-					if (id1 == -1 || id2 == -1)
-						continue;
-					vector<int> drop_set{ 0 };
-					if (_amb_manager->getAmbStartRoverID(id1) == 0 && _amb_manager->getAmbStartRoverID(id2) == 0)
-					{
-						if (_amb_manager->getAmbEndRoverID(id1) == 0)
-							drop_set.push_back(1);
-						if (_amb_manager->getAmbEndRoverID(id2) == 0)
-							drop_set.push_back(2);
-
-						CarrierphaseDDINGFactor* linsf = new CarrierphaseDDINGFactor(dd_iter.time, base_rover_site, param_iter->second, DD_sat_data, _gbias_model, freq_band, lever);
-						ResidualBlockInfo* residual_block_info = new ResidualBlockInfo(linsf, NULL, vector<double*>{_fgo_info->_para_pose[0], _fgo_info->_para_amb[id1], _fgo_info->_para_amb[id2]}, drop_set);
-						_fgo_info->marginalization_info->addResidualBlockInfo(residual_block_info);
-					}
+					const int id1 = _amb_manager->getAmbSearchIndex(make_pair(dd_iter.ref_sat_global_id, dd_iter.freq));
+					const int id2 = _amb_manager->getAmbSearchIndex(make_pair(dd_iter.nonref_sat_global_id, dd_iter.freq));
+					if (id1 == -1 || id2 == -1) continue;
+					vector<int> drop_set{0};
+					if (_amb_manager->getAmbEndRoverID(id1) == drop) drop_set.push_back(1);
+					if (_amb_manager->getAmbEndRoverID(id2) == drop) drop_set.push_back(2);
+					CarrierphaseDDINGFactor* f = new CarrierphaseDDINGFactor(dd_iter.time, base_rover_site, param_iter->second, DD_sat_data, _gbias_model, freq_band, lever);
+					_fgo_info->marginalization_info->addResidualBlockInfo(new ResidualBlockInfo(
+						f, NULL, vector<double*>{_fgo_info->_para_pose[drop], _fgo_info->_para_amb[id1], _fgo_info->_para_amb[id2]}, drop_set));
 				}
 			}
 		}
 		
 		vector<int> cur_amb = _amb_manager->getCurWinAmb();
-		for (int i = 0; i < cur_amb.size(); i++)
-		{
-			_fgo_info->addr_shift[reinterpret_cast<long>(_fgo_info->_para_amb[cur_amb[i]])] = _fgo_info->_para_amb[cur_amb[i]];
-		}
+		for (int id : cur_amb)
+			_fgo_info->addr_shift[reinterpret_cast<std::uintptr_t>(_fgo_info->_para_amb[id])] = _fgo_info->_para_amb[id];
 	}
 
 	void gnssprocesser::slide_window() {
 
-		if (_node_index_copy().size() == 0) return;
 		auto& gnss_node_index = _node_index();
+		if (gnss_node_index.empty()) return;
 
-		if (gnss_node_index.size() == 0) return;
-
-		for (auto& it : gnss_node_index) {
-			it--;
+		const int drop = _fgo_info->_margin_flag == fgo_info::MARGIN_SECOND_NEW
+			? _fgo_info->_margin_drop_index : 0;
+		std::vector<int> kept_nodes;
+		std::vector<std::vector<DDEquMsg>> kept_msgs;
+		for (int i = 0; i < static_cast<int>(gnss_node_index.size()); ++i)
+		{
+			int node = gnss_node_index[i];
+			if (node == drop) continue;
+			if (node > drop) --node;
+			kept_nodes.push_back(node);
+			if (i < static_cast<int>(_vDD_msg.size()))
+				kept_msgs.push_back(_vDD_msg[i]);
 		}
-
-		if (gnss_node_index[0] < 0) {
-			gnss_node_index.erase(gnss_node_index.begin());
-			_vDD_msg.erase(_vDD_msg.begin());
-		}
-
-		_amb_manager->slidingWindow();
+		gnss_node_index.swap(kept_nodes);
+		_vDD_msg.swap(kept_msgs);
+		_amb_manager->slidingWindow(drop);
 	}
 }

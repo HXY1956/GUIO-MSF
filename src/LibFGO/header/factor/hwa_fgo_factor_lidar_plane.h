@@ -6,26 +6,12 @@
 #include <iomanip>
 #include <iostream>
 #include "hwa_base_posetrans.h"
+#include "hwa_fgo_lidar_debug.h"
 
 using namespace hwa_base;
 
 namespace hwa_fgo
 {
-    /**
-     * @brief Runtime switch for the verbose lidar diagnostics.
-     *
-     * It is driven by <lidar><lidar_debug>, which lidarprocesser reads
-     * once at construction.  With it off the point-to-plane and
-     * point-to-line factors stay silent, so neither a Ceres iteration
-     * nor the marginalization pass (which re-evaluates every factor)
-     * drowns the console.
-     */
-    inline bool& lidar_debug_enabled()
-    {
-        static bool enabled = false;
-        return enabled;
-    }
-
     /**
      * @brief Point-to-plane lidar factor attached to a sliding-window node.
      *

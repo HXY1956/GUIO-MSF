@@ -218,6 +218,9 @@ namespace hwa_set
         /** @brief number of local-map keyframes kept for data association */
         int map_keyframe_size();
 
+        /** @brief Ceres wall-clock limit per solve [s] */
+        double lidar_solver_time_limit();
+
         /** @brief search radius for the plane / line fit [m] */
         double map_search_radius();
 
@@ -232,6 +235,9 @@ namespace hwa_set
         *                     false -> stay quiet (default, much faster)
         */
         bool lidar_debug();
+
+        /** @brief diagnostic level: 0 quiet, 1 summary, 2 factors, 3 features */
+        int lidar_debug_level();
 
         /* ---------- FGO lidar: global mapping ---------- */
         /** @brief output path of the merged global point cloud */

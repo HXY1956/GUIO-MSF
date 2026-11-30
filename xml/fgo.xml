@@ -420,8 +420,8 @@
   <dt_lidar_imu> 0.0 </dt_lidar_imu>
   <n_scans> 16 </n_scans>
   <window_size> 7 </window_size>
-  <use_pp> false </use_pp>                       <!-- mapping-only: point-plane factors are self-referential in the current graph -->
-  <use_scan> true </use_scan>
+  <use_pp> true </use_pp>                        <!-- source-connected plane-patch factors -->
+  <use_scan> true </use_scan>                    <!-- source-connected line-segment factors -->
   <use_segmenter> false </use_segmenter>
   <use_map> false </use_map>
   <build_map> true </build_map>
@@ -434,7 +434,7 @@
   <map_observation_noise> 0.02 </map_observation_noise>
   <distortion> false </distortion>
   <close_threshold> 0.3 </close_threshold>
-  <estimate_extrinsic> false </estimate_extrinsic>
+  <estimate_extrinsic> false </estimate_extrinsic> <!-- true: online LiDAR-IMU 6-DoF refinement in FGO -->
   <initial_extrinsic_rotation_cov> 1,1,1 </initial_extrinsic_rotation_cov>
   <initial_extrinsic_translation_cov> 9e-2,9e-2,1e-10 </initial_extrinsic_translation_cov>
 
@@ -448,11 +448,12 @@
   <range_image_cols> 1024 </range_image_cols>    <!-- Velodyne/Ouster horizontal resolution; Ouster 1024, Velodyne typically 1800 -->
   <intensity_is_time> false </intensity_is_time> <!-- intensity column carries the sweep time -->
   <map_keyframe_size> 20 </map_keyframe_size>    <!-- local feature map keyframes -->
+  <lidar_solver_time_limit> 0.04 </lidar_solver_time_limit>
   <map_search_radius> 0.5 </map_search_radius>   <!-- plane / line fit search radius [m] -->
   <map_display_period> 10 </map_display_period>  <!-- every N-th map keyframe is shown in the GLFW cloud view; 0 -> off -->
   <lidar_deskew_max_wait> 0.5 </lidar_deskew_max_wait> <!-- max wait [s] for the pose window; a stalled window (standstill) releases the sweep after this -->
   <lidar_proc_freq> 2 </lidar_proc_freq>          <!-- only process this many lidar sweeps per second (<=0 -> every sweep) -->
-  <lidar_debug> 0 </lidar_debug>                  <!-- 1 -> print the verbose FGO lidar diagnostics (factor dump, batch line, map checks); 0 -> quiet and faster -->
+  <lidar_debug> 0 </lidar_debug>                  <!-- 0=off, 1=keyframe/association/residual summaries + CSV, 2=per-factor/Jacobian/Hessian, 3=per-feature geometry -->
 
     <!-- FGO lidar: global mapping (keyframe slides out -> merged into the map) -->
   <global_map_output> map/global_map.pcd </global_map_output>

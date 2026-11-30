@@ -631,6 +631,18 @@ int hwa_set::set_lidar::map_display_period()
     return tmp_int;
 }
 
+double hwa_set::set_lidar::lidar_solver_time_limit()
+{
+    std::string tmp =
+        _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR)
+            .child_value("lidar_solver_time_limit");
+    str_erase(tmp);
+    double value = 0.04;
+    if (!tmp.empty())
+        value = std::stod(tmp);
+    return std::max(0.001, std::min(value, 5.0));
+}
+
 double hwa_set::set_lidar::lidar_deskew_max_wait()
 {
     std::string tmp = _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR).child_value("lidar_deskew_max_wait");
@@ -670,6 +682,28 @@ bool hwa_set::set_lidar::lidar_debug()
     if (tmp != "")
         tmp_bool = (tmp == "true" || tmp == "1" || tmp == "yes");
     return tmp_bool;
+}
+
+int hwa_set::set_lidar::lidar_debug_level()
+{
+    std::string tmp =
+        _doc.child(XMLKEY_ROOT).child(XMLKEY_LIDAR)
+            .child_value("lidar_debug");
+    str_erase(tmp);
+    if (tmp.empty())
+        return 0;
+    if (tmp == "true" || tmp == "yes")
+        return 1;
+    if (tmp == "false" || tmp == "no")
+        return 0;
+    try
+    {
+        return std::max(0, std::stoi(tmp));
+    }
+    catch (...)
+    {
+        return 0;
+    }
 }
 /* ==================================================================
  * FGO lidar: global mapping

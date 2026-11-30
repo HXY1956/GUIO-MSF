@@ -2,6 +2,7 @@
 #include "hwa_base_posetrans.h"   // base_att_trans::m2att for the .pg attitude
 #include <cstdlib>                // std::getenv for the A/B switches below
 #include <fstream>
+#include <iomanip>
 using namespace hwa_set;
 using namespace hwa_gnss;
 using namespace hwa_uwb;
@@ -223,9 +224,81 @@ namespace hwa_fgo {
 
         _vector_to_double();
 
+        int lidar_diag_solve = -1;
+        if (UseLidar && lidarworker && hwa_fgo::lidar_debug_enabled())
+            lidar_diag_solve = lidarworker->beginOptimizationDiagnostics();
+
+        const bool detailed_factor_cost =
+            lidar_diag_solve >= 0 && lidarworker->diagnosticLevel() >= 2;
+        auto workerLabel = [&](baseprocesser* worker) -> std::string
+        {
+            if (insworker && worker == insworker.get())
+                return "IMU";
+            if (margworker && worker == margworker.get())
+                return "MARG";
+            if (lidarworker && worker == lidarworker.get())
+                return "LIDAR";
+            if (gnssworker && worker == gnssworker.get())
+                return "GNSS";
+            if (uwbworker && worker == uwbworker.get())
+                return "UWB";
+            if (trackworker && worker == trackworker.get())
+                return "TRACK";
+            if (zuptworker && worker == zuptworker.get())
+                return "ZUPT";
+            if (nhcworker && worker == nhcworker.get())
+                return "NHC";
+            for (const auto& item : visworker)
+                if (item.second && worker == item.second.get())
+                    return "VIS" + std::to_string(item.first);
+            return sensor_node2str(worker->_get_node_type());
+        };
+        auto problemCost = [&problem](double& cost) -> bool
+        {
+            ceres::Problem::EvaluateOptions eval_options;
+            std::vector<double> residuals;
+            return problem.Evaluate(
+                eval_options, &cost, &residuals, NULL, NULL);
+        };
         for (auto worker : all_workers) {
             if (_factorsEnabled(worker))
+            {
+                double before_cost = -1.0;
+                if (detailed_factor_cost)
+                    problemCost(before_cost);
                 worker->_addResidualBlocks(problem);
+                if (detailed_factor_cost)
+                {
+                    double after_cost = -1.0;
+                    if (before_cost >= 0.0 &&
+                        problemCost(after_cost))
+                    {
+                        std::cout << "[FGO][DIAG][factor_cost] solve="
+                                  << lidar_diag_solve << " worker="
+                                  << workerLabel(worker)
+                                  << " cumulative_cost=" << std::scientific
+                                  << std::setprecision(8) << after_cost
+                                  << " incremental_cost="
+                                  << (after_cost - before_cost)
+                                  << std::endl;
+                    }
+                }
+            }
+        }
+
+        if (lidar_diag_solve >= 0)
+        {
+            ceres::Problem::EvaluateOptions eval_options;
+            double cost = -1.0;
+            std::vector<double> residuals;
+            if (problem.Evaluate(eval_options, &cost, &residuals, NULL, NULL))
+            {
+                std::cout << "[FGO][DIAG][problem] solve="
+                          << lidar_diag_solve << " stage=pre cost="
+                          << std::scientific << std::setprecision(8) << cost
+                          << " residual_n=" << residuals.size()
+                          << std::endl;
+            }
         }
         TicToc t_opt;
         ceres::Solver::Options options;
@@ -237,10 +310,13 @@ namespace hwa_fgo {
 
         // options.max_num_iterations = high_effort ? 30 : 8;
         //options.num_threads = kCeresSolveThreads;
+        double solver_time_limit = 0.04;
+        if (UseLidar && lidarworker)
+            solver_time_limit = lidarworker->solverTimeLimit();
         if(_info()->_margin_flag == fgo_info::MARGIN_OLD)
-            options.max_solver_time_in_seconds = 0.04 * 4.0 / 5.0;
+            options.max_solver_time_in_seconds = solver_time_limit * 4.0 / 5.0;
         else
-            options.max_solver_time_in_seconds = 0.04;
+            options.max_solver_time_in_seconds = solver_time_limit;
 
 
         if(!_info()->_local_window)
@@ -248,6 +324,27 @@ namespace hwa_fgo {
 
         ceres::Solver::Summary summary;
         ceres::Solve(options, &problem, &summary);
+
+        if (UseLidar && lidarworker)
+            lidarworker->recordOptimizationSummary(
+                summary, solverProducedSolution(summary));
+
+        if (lidar_diag_solve >= 0)
+        {
+            ceres::Problem::EvaluateOptions eval_options;
+            double cost = -1.0;
+            std::vector<double> residuals;
+            if (problem.Evaluate(eval_options, &cost, &residuals, NULL, NULL))
+            {
+                std::cout << "[FGO][DIAG][problem] solve="
+                          << lidar_diag_solve << " stage=post cost="
+                          << std::scientific << std::setprecision(8) << cost
+                          << " residual_n=" << residuals.size()
+                          << std::endl;
+            }
+            lidarworker->endOptimizationDiagnostics(
+                summary, solverProducedSolution(summary));
+        }
 
         std::cout << summary.BriefReport() << endl;
         std::cout << "Optimization SPENT: " << t_opt.toc() << "\n";

@@ -16,11 +16,15 @@
 #include "hwa_lidar_feature.h"
 #include "hwa_lidar_globalmap.h"
 #include "hwa_fgo_baseprocesser.h"
-#include "hwa_fgo_factor_lidar_plane.h"
-#include "hwa_fgo_factor_lidar_edge.h"
+#include "hwa_fgo_factor_lidar_feature.h"
+#include "hwa_fgo_lidar_debug.h"
 #include "hwa_fgo_factor_initial_pose.h"
 
+#include <ceres/cost_function.h>
+
 #include <deque>
+#include <cstdint>
+#include <fstream>
 #include <functional>
 #include <set>
 #include <unordered_set>
@@ -30,6 +34,47 @@ using namespace hwa_lidar;
 
 namespace hwa_fgo
 {
+    struct LidarFeatureSourceSupport
+    {
+        int keyframe_id = -1;
+        std::vector<Eigen::Vector3d> support_points;
+    };
+
+    /// A merged plane patch in the Submap / solver frame.
+    struct LidarPlaneFeature
+    {
+        int id = -1;
+        size_t map_version = 0;
+        Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+        Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
+        Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
+        Eigen::Matrix3d sqrt_information = Eigen::Matrix3d::Identity();
+        int support_count = 0;
+        double extent = 0.0;
+        double fit_rms = 0.0;
+        std::vector<Eigen::Vector3d> support_points;
+        std::vector<LidarFeatureSourceSupport> source_support;
+        std::vector<int> source_keyframe_ids;
+    };
+
+    /// A merged line segment in the Submap / solver frame.
+    struct LidarLineFeature
+    {
+        int id = -1;
+        size_t map_version = 0;
+        Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+        Eigen::Vector3d direction = Eigen::Vector3d::UnitX();
+        Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
+        Eigen::Matrix<double, 6, 6> sqrt_information =
+            Eigen::Matrix<double, 6, 6>::Identity();
+        int support_count = 0;
+        double length = 0.0;
+        double fit_rms = 0.0;
+        std::vector<Eigen::Vector3d> support_points;
+        std::vector<LidarFeatureSourceSupport> source_support;
+        std::vector<int> source_keyframe_ids;
+    };
+
     /**
      * @brief FGO lidar measurement processor.
      *
@@ -38,17 +83,19 @@ namespace hwa_fgo
      *   sweep file
      *     -> feature extraction        (Velodyne ring-LOAM / Livox k-NN)
      *     -> motion compensation       (IMU pre-integration of the window)
-     *     -> data association          (local feature map of recent keyframes)
-     *     -> residual / Jacobian       (analytic, see the factor headers)
+     *     -> patch / segment extraction
+     *     -> structure association     (current feature <-> Submap feature)
+     *     -> structure factors         (one factor per matched Submap feature)
      *
      * Like the UWB processor the lidar does **not** insert its own states.  A
      * completed sweep is deskewed onto an unmatched sliding-window node whose
      * time lies inside the sweep's real point-time interval.
      *
-     * The map plane / line is held in ECEF and rebuilt once per lidar epoch
-     * from the map keyframes evaluated at their current window estimates, so
-     * the factors are linearized against the association geometry of that
-     * epoch (the LIO-SAM / VINS-Fusion scheme).
+     * The Submap is built from pose-graph-corrected keyframes in the existing
+     * local ENU solver frame.  Surface and edge feature points are first merged
+     * into patches / segments (the MSF planar-patch idea), then matched to the
+     * current sweep.  A matched reference structure contributes one factor,
+     * rather than one residual per source point.
      */
     class lidarprocesser : public baseprocesser, public lidar_base
     {
@@ -72,9 +119,31 @@ namespace hwa_fgo
         void _fgo_vector_to_double() override;
         void _fgo_double_to_vector() override;
 
-        int  surfObservationCount() const { return static_cast<int>(_surf_obs.size()); }
-        int  edgeObservationCount() const { return static_cast<int>(_edge_obs.size()); }
+        int  surfObservationCount() const { return static_cast<int>(_plane_obs.size()); }
+        int  edgeObservationCount() const { return static_cast<int>(_line_obs.size()); }
         bool estimateExtrinsic() const { return _estimate_extrinsic; }
+        Eigen::Vector3d estimatedExtrinsicTranslation() const
+        {
+            return Eigen::Vector3d(
+                _para_ex[0], _para_ex[1], _para_ex[2]);
+        }
+        Eigen::Matrix3d estimatedExtrinsicRotation() const
+        {
+            return Eigen::Quaterniond(
+                _para_ex[6], _para_ex[3],
+                _para_ex[4], _para_ex[5])
+                .normalized().toRotationMatrix();
+        }
+        double solverTimeLimit() const { return _solver_time_limit; }
+        size_t mapVersion() const { return _map_version; }
+
+        /// Capture/evaluate the LiDAR diagnostic chain around one Ceres solve.
+        int beginOptimizationDiagnostics();
+        void endOptimizationDiagnostics(
+            const ceres::Solver::Summary& summary, bool converged);
+        void recordOptimizationSummary(
+            const ceres::Solver::Summary& summary, bool converged);
+        int diagnosticLevel() const { return _diag_level; }
 
         // ---- global mapping --------------------------------------------
         /**
@@ -157,25 +226,72 @@ namespace hwa_fgo
         const std::string& globalMapOutputPath() const { return _global_map_output; }
 
     private:
-        /// One point-to-plane observation of one keyframe node.
-        struct LidarSurfObs
-        {
-            int node = -1;                  ///< sliding-window node
-            Eigen::Vector3d p_l = Eigen::Vector3d::Zero();  ///< lidar frame, t_node
-            Eigen::Vector3d n_w = Eigen::Vector3d::UnitZ();
-            double d_w = 0.0;
-            double sqrt_info = 100.0;
-        };
-
-        /// One point-to-line observation of one keyframe node.
-        struct LidarEdgeObs
+        /// One matched plane patch belonging to one sliding-window node.
+        struct LidarPlaneObs
         {
             int node = -1;
-            Eigen::Vector3d p_l = Eigen::Vector3d::Zero();
-            Eigen::Vector3d A_w = Eigen::Vector3d::Zero();
-            Eigen::Vector3d B_w = Eigen::Vector3d::Zero();
-            double sqrt_info = 100.0;
+            int factor_id = -1;
+            int current_feature_id = -1;
+            int reference_feature_id = -1;
+            int merged_current_count = 1;
+            double node_time = 0.0;
+            size_t map_version = 0;
+            SO3 raw_R_e_b = SO3::Identity();
+            Triple raw_t_e_b = Triple::Zero();
+            Eigen::Vector3d centroid_l = Eigen::Vector3d::Zero();
+            Eigen::Vector3d normal_l = Eigen::Vector3d::UnitZ();
+            Eigen::Vector3d reference_centroid =
+                Eigen::Vector3d::Zero();
+            Eigen::Vector3d reference_normal =
+                Eigen::Vector3d::UnitZ();
+            Eigen::Matrix3d sqrt_information = Eigen::Matrix3d::Identity();
+            Eigen::Matrix<double, 4, 4> relative_sqrt_information =
+                Eigen::Matrix<double, 4, 4>::Identity();
+            int reference_source_node = -1;
+            Eigen::Vector3d reference_centroid_source =
+                Eigen::Vector3d::Zero();
+            Eigen::Vector3d reference_normal_source =
+                Eigen::Vector3d::UnitZ();
+            std::vector<int> reference_source_nodes;
         };
+
+        /// One matched line segment belonging to one sliding-window node.
+        struct LidarLineObs
+        {
+            int node = -1;
+            int factor_id = -1;
+            int current_feature_id = -1;
+            int reference_feature_id = -1;
+            int merged_current_count = 1;
+            double node_time = 0.0;
+            size_t map_version = 0;
+            SO3 raw_R_e_b = SO3::Identity();
+            Triple raw_t_e_b = Triple::Zero();
+            double current_length = 0.0;
+            double reference_length = 0.0;
+            double association_perpendicular = 0.0;
+            double overlap_ratio = 0.0;
+            double direction_angle_deg = 0.0;
+            Eigen::Vector3d centroid_l = Eigen::Vector3d::Zero();
+            Eigen::Vector3d direction_l = Eigen::Vector3d::UnitX();
+            Eigen::Vector3d reference_centroid =
+                Eigen::Vector3d::Zero();
+            Eigen::Vector3d reference_direction =
+                Eigen::Vector3d::UnitX();
+            Eigen::Matrix<double, 6, 6> sqrt_information =
+                Eigen::Matrix<double, 6, 6>::Identity();
+            int reference_source_node = -1;
+            Eigen::Vector3d reference_centroid_source =
+                Eigen::Vector3d::Zero();
+            Eigen::Vector3d reference_direction_source =
+                Eigen::Vector3d::UnitX();
+            std::vector<int> reference_source_nodes;
+        };
+
+        ceres::CostFunction* _createPlaneFactor(
+            const LidarPlaneObs& obs, bool relative_source) const;
+        ceres::CostFunction* _createLineFactor(
+            const LidarLineObs& obs, bool relative_source) const;
 
     /// One sweep as it came from the sensor: raw points, per-point time and
     /// ring.  It is kept per map keyframe so the complete sweep can be
@@ -230,14 +346,6 @@ namespace hwa_fgo
             std::vector<pending_sweep> raws;
             bool   raws_lost = false;       ///< cap hit: do not re-deskew this one
 
-            /// Dense association points (body frame), voxel-downsampled from
-            /// 'cloud' and cached.  ~400 plane *features* per sweep are far too
-            /// sparse for a kNN(5) plane fit: the 2026-09-23 run rejected 48%
-            /// of the plane queries on the correspondence radius and 33% on
-            /// the planarity test.  The full sweep at ~0.3 m restores the
-            /// density LIO-SAM gets from its uncapped surf cloud.
-            std::vector<Triple> dense;
-            bool dense_ready = false;
         };
 
         // ---- pipeline --------------------------------------------------
@@ -259,6 +367,8 @@ namespace hwa_fgo
                            double& deskew_ms,
                            double& extract_ms);
         bool _poseOfMapKeyframe(const MapKeyFrame& kf, SO3& R_e_b, Triple& t_e_b) const;
+        bool _poseOfSubmapKeyframe(const MapKeyFrame& kf,
+                                   SO3& R_s_b, Triple& t_s_b) const;
 
         /// Re-express a compensated cloud from the reference pose it was
         /// compensated against (A, a) onto the reference pose that is valid
@@ -315,17 +425,34 @@ namespace hwa_fgo
         /// comparing against it isolates the frame-to-frame rotation error from
         /// the accumulated drift of the whole map.
         std::unordered_set<uint64_t> _prev_voxels;
-        /// Association submap: the union of the keyframes within
-        /// kAssocSubmapRadius of 'p_cur' and those seen within
-        /// kAssocSubmapRecent seconds of 't_cur'.
+        /// Rebuild the plane/line reference features of the association
+        /// Submap.  Positions use the pose-graph-corrected keyframe poses and
+        /// all features in one build share _map_version.
         void _buildLocalMap(const Triple& p_cur, double t_cur);
+        std::vector<LidarPlaneFeature> _extractPlaneFeatures(
+            const std::vector<Triple>& seeds,
+            const std::vector<int>& source_nodes,
+            size_t map_version);
+        std::vector<LidarLineFeature> _extractLineFeatures(
+            const std::vector<Triple>& seeds,
+            const std::vector<int>& source_nodes,
+            size_t map_version);
+        void _diagnoseLidarFactors(const char* stage);
+        void _logFeatureGeometry(const char* kind,
+                                 const LidarPlaneFeature& feature,
+                                 double node_time) const;
+        void _logFeatureGeometry(const char* kind,
+                                 const LidarLineFeature& feature,
+                                 double node_time) const;
 
         /// True when the keyframe still owns a live sliding-window pose.
         bool _isLiveMapKeyframe(const MapKeyFrame& kf) const
         {
             return kf.node >= 0 && kf.node < _fgo_info->rover_count;
         }
-        int  _associate(const lidar_feature_set& comp, int node);
+        int _associate(const std::vector<LidarPlaneFeature>& current_planes,
+                       const std::vector<LidarLineFeature>& current_lines,
+                       int node, const SO3& R_s_b, const Triple& t_s_b);
         void _pushMapKeyframe(int node, double time,
                               const std::vector<Triple>& surf_b,
                               const std::vector<Triple>& edge_b,
@@ -351,6 +478,7 @@ namespace hwa_fgo
                                 const CloudPtr& cloud,
                                 const CloudPtr& feature_lidar);
         void _initExtrinsicBlock();
+        void _loadExtrinsicPriorConfiguration(set_lidar* lset);
         void _initGlobalMap(set_lidar* lset);
 
         // ---- input -----------------------------------------------------
@@ -372,6 +500,7 @@ namespace hwa_fgo
         /// per-keyframe prints of this processor, so a normal run only shows
         /// the startup lines and the warnings.
         bool   _debug_info = false;
+        int    _diag_level = 0;
 
         // ---- map -------------------------------------------------------
         std::deque<MapKeyFrame> _map_kfs;
@@ -384,22 +513,26 @@ namespace hwa_fgo
         /// gate uses the ESTIMATED motion, so it cannot see a pure attitude
         /// drift - that needs the absolute / loop constraints.
         double _map_trans_thresh = 1.0;         ///< [m]
-        double _map_rot_thresh_deg = 10.0;      ///< [deg]
+        double _map_rot_thresh_rad = 0.17453292519943295;
         /// Diagnostics of the raw-retention / re-deskew path.
         long   _redeskew_total = 0;
         long   _fold_total = 0;
-        int    _knn = 5;
-
-        CloudPtr _map_surf_cloud;                       ///< local map, ECEF
-        CloudPtr _map_edge_cloud;
-        pcl::KdTreeFLANN<PointType> _kd_surf;
-        pcl::KdTreeFLANN<PointType> _kd_edge;
+        std::vector<LidarPlaneFeature> _submap_planes;
+        std::vector<LidarLineFeature> _submap_lines;
+        size_t _map_version = 0;
+        size_t _submap_build_seq = 0;
+        int _next_plane_id = 0;
+        int _next_line_id = 0;
+        int _next_factor_id = 0;
 
         // ---- residuals -------------------------------------------------
-        std::vector<LidarSurfObs> _surf_obs;
-        std::vector<LidarEdgeObs> _edge_obs;
-        double _surf_sqrt_info = 100.0;
-        double _edge_sqrt_info = 100.0;
+        std::vector<LidarPlaneObs> _plane_obs;
+        std::vector<LidarLineObs> _line_obs;
+        double _plane_position_sigma = 0.2;
+        double _line_position_sigma = 0.4;
+        double _plane_angle_sigma = 0.03;
+        double _line_angle_sigma = 0.03;
+        double _solver_time_limit = 0.04;
 
         // ---- association diagnostics (reset once per LiDAR batch) -------
         // Why a plane/edge feature did NOT become an observation, plus how
@@ -407,20 +540,50 @@ namespace hwa_fgo
         // one-shot association of this factor these counters are the only way
         // to tell "no map yet / gate too tight / not planar / plane fit bad"
         // apart - see the "rej ..." / "res ..." fields of the batch line.
-        int    _assoc_q_surf = 0, _assoc_rej_surf_knn = 0, _assoc_rej_surf_rad = 0,
-               _assoc_rej_surf_eig = 0, _assoc_rej_surf_plv = 0,
-               _assoc_rej_surf_res = 0, _assoc_cap_dropped = 0;
-        int    _assoc_q_edge = 0, _assoc_rej_edge_knn = 0, _assoc_rej_edge_rad = 0,
-               _assoc_rej_edge_eig = 0, _assoc_rej_edge_ext = 0;
-        double _assoc_gate_max = 0.0;     ///< largest range-scaled gate used [m]
-        int    _assoc_res_n = 0;          ///< accepted surf observations
-        double _assoc_res_abs = 0.0;      ///< sum |n.p - d| of those [m]
+        int _assoc_q_surf = 0, _assoc_rej_surf_normal = 0,
+            _assoc_rej_surf_offset = 0, _assoc_rej_surf_footprint = 0,
+            _assoc_cap_dropped = 0;
+        int _assoc_q_edge = 0, _assoc_rej_edge_dir = 0,
+            _assoc_rej_edge_dist = 0, _assoc_rej_edge_overlap = 0;
+        int _assoc_folded_surf = 0, _assoc_folded_edge = 0;
+        int _assoc_matched_surf = 0, _assoc_matched_edge = 0;
+        double _assoc_gate_max = 0.0;
+        int    _assoc_res_n = 0;
+        double _assoc_res_abs = 0.0;
         double _assoc_res_max = 0.0;
+
+        struct DiagNodeSnapshot
+        {
+            Triple p = Triple::Zero();
+            SO3 R = SO3::Identity();
+            double time = 0.0;
+        };
+        long _diag_solve_id = 0;
+        long _runtime_solve_id = 0;
+        std::vector<DiagNodeSnapshot> _diag_pre_nodes;
+        Triple _diag_pre_t_bl = Triple::Zero();
+        SO3 _diag_pre_R_bl = SO3::Identity();
+        std::ofstream _diag_factor_csv;
+        bool _diag_csv_ready = false;
+        std::ofstream _runtime_csv;
+        bool _runtime_csv_ready = false;
+        int _last_plane_candidates = 0;
+        int _last_line_candidates = 0;
+        int _last_plane_matched = 0;
+        int _last_line_matched = 0;
+        int _last_plane_factors_new = 0;
+        int _last_line_factors_new = 0;
+        int _last_ref_plane = 0;
+        int _last_ref_line = 0;
 
         // ---- extrinsic parameter block (lidar -> body) -----------------
         double _para_ex[SIZE_POSE];
         Eigen::Vector3d _init_t_bl = Eigen::Vector3d::Zero();
         Eigen::Quaterniond _init_q_bl = Eigen::Quaterniond::Identity();
+        Eigen::Vector3d _extrinsic_rotation_sigma =
+            Eigen::Vector3d::Constant(0.001);
+        Eigen::Vector3d _extrinsic_translation_sigma =
+            Eigen::Vector3d::Constant(0.01);
 
         // ---- global mapping --------------------------------------------
         lidar_global_map _global_map;
